@@ -18,7 +18,7 @@ make fuzz-libfuzzer CC=clang  # coverage-guided fuzzing
 make tsan CC=clang            # data races under ThreadSanitizer
 ```
 
-You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or later), and a libc with `arc4random(3)` (the BSDs, macOS, glibc 2.36 or later).
+You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or later), and a libc with `arc4random(3)` (the BSDs, macOS, glibc 2.36 or later).  For musl based systems an older arc4random.c file can be found in the master or the repo this one was cloned from and I have verified if edit Makefile to include it, it works at least on an Alpine Linux aarch64 Chromebook.  However, because it uses the crypto-graphically broken RC4 algorithm I am not making it readily available as it more than likely does reduce the security margin due to no longer being a high quality RNG.
 
 The library is compiled for one page size, and that page size must equal the running kernel's. aarch64 kernels use 4 KiB, 16 KiB (for example Raspberry Pi 5 and Apple hardware) or 64 KiB pages. The Makefile detects the build machine's page size. When cross-compiling, pass it: `make OTTO_PAGE_SHIFT=14` (16 KiB). A mismatched build refuses to start.
 
