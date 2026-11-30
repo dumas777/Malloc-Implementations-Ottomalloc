@@ -1392,6 +1392,23 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 }
 
 /*
+ * OTTO FIX (#15): a pool's lock index (d->mutex) lives in its writable
+ * descriptor.  If corruption changed it, don't index the lock array out
+ * of bounds with it, nor let another pool's valid index make two pools
+ * share a lock: it must be in range and the pool's own, by the pool table
+ * in the read-only options.
+ */
+static inline int
+pool_mutex(struct dir_info *d)
+{
+	int n = d->mutex;
+
+	if ((u_int)n >= mopts.malloc_mutexes || mopts.malloc_pool[n] != d)
+		wrterror(NULL, "bad pool index %d", n);
+	return n;
+}
+
+/*
  * Common function for handling recursion.  Only
  * print the error message once, to avoid making the problem
  * potentially worse.
@@ -1406,7 +1423,7 @@ malloc_recurse(struct dir_info *d)
 		wrterror(d, "recursive call");
 	}
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_UNLOCK(pool_mutex(d));
 	errno = EDEADLK;
 }
 
@@ -1513,7 +1530,7 @@ DEF_STRONG(_malloc_init);
 		_malloc_init(0);	\
 		d = (p);		\
 	}				\
-	_MALLOC_LOCK(d->mutex);		\
+	_MALLOC_LOCK(pool_mutex(d));		\
 	d->func = fn;			\
 	if (d->active++) {		\
 		malloc_recurse(d);	\
@@ -1522,7 +1539,7 @@ DEF_STRONG(_malloc_init);
 
 #define EPILOGUE()				\
 	d->active--;				\
-	_MALLOC_UNLOCK(d->mutex);		\
+	_MALLOC_UNLOCK(pool_mutex(d));		\
 	if (r == NULL && mopts.malloc_xmalloc)	\
 		wrterror(d, "out of memory");	\
 	if (r != NULL)				\
@@ -1580,9 +1597,9 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 			u_int j = (argpool->mutex + i) & (nmutexes - 1);
 
 			pool->active--;
-			_MALLOC_UNLOCK(pool->mutex);
+			_MALLOC_UNLOCK(pool_mutex(pool));
 			pool = mopts.malloc_pool[j];
-			_MALLOC_LOCK(pool->mutex);
+			_MALLOC_LOCK(pool_mutex(pool));
 			pool->active++;
 			r = find(pool, p);
 			if (r != NULL) {
@@ -1763,7 +1780,7 @@ free(void *ptr)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "free() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	_MALLOC_LOCK(pool_mutex(d));
 	d->func = "free";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -1771,7 +1788,7 @@ free(void *ptr)
 	}
 	ofree(&d, ptr, 0, 0, 0);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_UNLOCK(pool_mutex(d));
 	errno = saved_errno;
 }
 DEF_STRONG(free);
@@ -1801,7 +1818,7 @@ freezero(void *ptr, size_t sz)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "freezero() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	_MALLOC_LOCK(pool_mutex(d));
 	d->func = "freezero";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -1809,7 +1826,7 @@ freezero(void *ptr, size_t sz)
 	}
 	ofree(&d, ptr, 1, 1, sz);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_UNLOCK(pool_mutex(d));
 	errno = saved_errno;
 }
 DEF_WEAK(freezero);
@@ -2033,7 +2050,7 @@ calloc(size_t nmemb, size_t size)
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		_MALLOC_UNLOCK(pool_mutex(d));
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2059,7 +2076,7 @@ calloc_conceal(size_t nmemb, size_t size)
 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    nmemb > 0 && SIZE_MAX / nmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		_MALLOC_UNLOCK(pool_mutex(d));
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2237,7 +2254,7 @@ recallocarray(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
 	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
 		d->active--;
-		_MALLOC_UNLOCK(d->mutex);
+		_MALLOC_UNLOCK(pool_mutex(d));
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");
 		errno = ENOMEM;
@@ -2249,7 +2266,7 @@ recallocarray(void *ptr, size_t oldnmemb, size_t newnmemb, size_t size)
 		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
 		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
 			d->active--;
-			_MALLOC_UNLOCK(d->mutex);
+			_MALLOC_UNLOCK(pool_mutex(d));
 			errno = EINVAL;
 			return NULL;
 		}
@@ -2408,7 +2425,7 @@ posix_memalign(void **memptr, size_t alignment, size_t size)
 		_malloc_init(0);
 		d = getpool();
 	}
-	_MALLOC_LOCK(d->mutex);
+	_MALLOC_LOCK(pool_mutex(d));
 	d->func = "posix_memalign";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -2417,7 +2434,7 @@ posix_memalign(void **memptr, size_t alignment, size_t size)
 	SET_CALLER(d, caller(d));
 	r = omemalign(d, alignment, size, 0);
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_UNLOCK(pool_mutex(d));
 	if (r == NULL) {
 		if (mopts.malloc_xmalloc)
 			wrterror(d, "out of memory");

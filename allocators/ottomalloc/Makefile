@@ -49,8 +49,15 @@ tests/ottomalloc_wrongpage.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_WRONG_SHIFT) -c ottomalloc.c -o $@
 
-tests/ottotest: tests/ottotest.c ottomalloc.o
-	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c ottomalloc.o $(LIBS)
+# The test programs link objects built with the test hooks
+# (-DOTTO_TEST_HOOKS); the library itself never has them.
+tests/ottomalloc_hooks.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -DOTTO_TEST_HOOKS \
+	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+
+tests/ottotest: tests/ottotest.c tests/ottomalloc_hooks.o
+	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_hooks.o \
+	    $(LIBS)
 
 tests/opts_global: tests/opts_global.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/opts_global.c ottomalloc.o $(LIBS)
@@ -67,7 +74,8 @@ tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
 # pattern, so reads of uninitialised variables misbehave reliably.
 tests/ottomalloc_pattern.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -ftrivial-auto-var-init=pattern \
-	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
+	    -o $@
 
 tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_pattern.o \
@@ -77,7 +85,8 @@ tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
 # growing a block in place has only an address hint.
 tests/ottomalloc_hintonly.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -DOTTO_NO_NOREPLACE \
-	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
+	    -o $@
 
 tests/ottotest_hintonly: tests/ottotest.c tests/ottomalloc_hintonly.o
 	$(CC) $(CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
@@ -165,7 +174,7 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 .PHONY: all test clean fuzz fuzz-libfuzzer tsan

@@ -27,6 +27,11 @@
 
 #include "../ottomalloc.h"
 
+/* test hooks, in the test builds only (-DOTTO_TEST_HOOKS) */
+int	otto_test_pool_count(void);
+void	otto_test_set_pool_index(int, int);
+void	otto_malloc_lock(int);		/* hidden, but linked in */
+
 #define TIMEOUT_SECS	60
 
 static int failures;
@@ -990,6 +995,66 @@ t_realloc_large_interior_moved(void)
 	(void)otto_realloc(p + 16, 3500);
 }
 
+/*
+ * OTTO FIX (#15), from obsdmalloc (OBM 3): each pool's lock index
+ * (d->mutex) lives in its writable descriptor and selects a mutex.  If
+ * corruption changed it, the next call must abort cleanly, not index the
+ * lock array out of bounds, nor (with another pool's valid index) let two
+ * pools share a lock.
+ */
+static void
+corrupt_index_then_allocate(int value)
+{
+	int i, n;
+
+	otto_free(otto_malloc(1));
+	n = otto_test_pool_count();
+	CHECK(n > 1);
+	for (i = 1; i < n; i++)	/* whichever pool this thread uses */
+		otto_test_set_pool_index(i, value);
+	otto_free(otto_malloc(16));
+}
+
+static void
+t_pool_index_high(void)
+{
+	corrupt_index_then_allocate(1000);
+}
+
+static void
+t_pool_index_negative(void)
+{
+	corrupt_index_then_allocate(-5);
+}
+
+/* far out of range: even reading the pool table with it would fault */
+static void
+t_pool_index_huge(void)
+{
+	corrupt_index_then_allocate(0x7fffffff);
+}
+
+static void
+t_pool_index_swapped(void)
+{
+	int i, n;
+
+	otto_free(otto_malloc(1));
+	n = otto_test_pool_count();
+	CHECK(n > 2);
+	for (i = 1; i < n; i++)
+		otto_test_set_pool_index(i, i == 1 ? 2 : 1);
+	otto_free(otto_malloc(16));
+}
+
+/* ... and the lock function itself refuses an index past its array */
+static void
+t_lock_index_range(void)
+{
+	otto_free(otto_malloc(1));
+	otto_malloc_lock(40);
+}
+
 /* a block moved to its page's end, passed by its page's start */
 static void
 t_recallocarray_same_page_start(void)
@@ -1482,6 +1547,16 @@ static const struct test tests[] = {
 	    NULL, E_ABORT, "bogus" },
 	{ "realloc_large_interior_moved", t_realloc_large_interior_moved, NULL,
 	    E_ABORT, "bogus" },
+	{ "pool_index_high",	t_pool_index_high,	NULL,	E_ABORT,
+	    "bad pool index" },
+	{ "pool_index_negative", t_pool_index_negative,	NULL,	E_ABORT,
+	    "bad pool index" },
+	{ "pool_index_huge",	t_pool_index_huge,	NULL,	E_ABORT,
+	    "bad pool index" },
+	{ "pool_index_swapped",	t_pool_index_swapped,	NULL,	E_ABORT,
+	    "bad pool index" },
+	{ "lock_index_range",	t_lock_index_range,	NULL,	E_ABORT,
+	    "bad pool index" },
 #if defined(__linux__)
 	{ "conceal_nodump",	t_conceal_nodump,	NULL,	E_OK, NULL },
 #endif

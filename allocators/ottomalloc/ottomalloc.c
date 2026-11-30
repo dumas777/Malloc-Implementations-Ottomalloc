@@ -291,11 +291,21 @@ static _Thread_local uint32_t otto_held;
 #error "otto_held needs more bits"
 #endif
 
+/* OTTO FIX (#15): never index otto_mutexes[] or shift by a bad index. */
+static inline void
+otto_check_index(int n)
+{
+	if ((u_int)n >= _MALLOC_MUTEXES)
+		wrterror(NULL, "bad pool index %d", n);
+}
+
 void
 otto_malloc_lock(int n)
 {
-	uint32_t bit = (uint32_t)1 << n;
+	uint32_t bit;
 
+	otto_check_index(n);
+	bit = (uint32_t)1 << n;
 	if (otto_held & bit)
 		wrterror(NULL, "recursive call");
 	otto_held |= bit;
@@ -305,6 +315,7 @@ otto_malloc_lock(int n)
 void
 otto_malloc_unlock(int n)
 {
+	otto_check_index(n);
 	pthread_mutex_unlock(&otto_mutexes[n]);
 	otto_held &= ~((uint32_t)1 << n);
 }
@@ -699,7 +710,7 @@ otto_malloc_usable_size(void *p)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "malloc_usable_size() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	_MALLOC_LOCK(pool_mutex(d));
 	d->func = "malloc_usable_size";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -743,7 +754,7 @@ otto_malloc_usable_size(void *p)
 		d = pool;
 	}
 	d->active--;
-	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_UNLOCK(pool_mutex(d));
 	errno = saved_errno;
 	return ret;
 }
@@ -753,3 +764,29 @@ otto_getsize(void *p)
 {
 	return otto_malloc_usable_size(p);
 }
+
+#ifdef OTTO_TEST_HOOKS
+/*
+ * Test hooks, compiled only into the test programs' objects
+ * (tests/ottomalloc_hooks.o and the other test builds), never into the
+ * library.  They read and change internals, as corruption might.
+ */
+int	otto_test_pool_count(void);
+void	otto_test_set_pool_index(int, int);
+
+/* The number of pools, 0 before they exist. */
+int
+otto_test_pool_count(void)
+{
+	return mopts.malloc_pool[1] == NULL ? 0 : (int)mopts.malloc_mutexes;
+}
+
+/* Overwrite pool i's lock index. */
+void
+otto_test_set_pool_index(int i, int value)
+{
+	if (otto_test_pool_count() > 0 && i >= 0 &&
+	    (u_int)i < mopts.malloc_mutexes)
+		mopts.malloc_pool[i]->mutex = value;
+}
+#endif
