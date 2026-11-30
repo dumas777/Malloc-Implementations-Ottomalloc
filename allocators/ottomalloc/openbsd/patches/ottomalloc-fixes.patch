@@ -80,7 +80,8 @@ tests/ottotest.c.
     after the request, and free, freezero, realloc, recallocarray and
     malloc_usable_size use the true size.
 
-(#3, #4, #8 and #11 are in ottomalloc.c / compat/, not in malloc.c.)
+(#3, #4, #8, #11 and #19 are in ottomalloc.c / compat/, not in malloc.c;
+#15 is in both.)
 
 --- a/malloc.c
 +++ b/malloc.c

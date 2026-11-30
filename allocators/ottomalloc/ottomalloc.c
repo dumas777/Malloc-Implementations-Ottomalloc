@@ -400,6 +400,27 @@ otto_atfork_release(void)
 	pthread_mutex_unlock(&otto_init_lock);
 }
 
+/*
+ * OTTO FIX (#19): each pool keeps a batch of unused random bytes in its
+ * descriptor, which fork copies, so every child began by making its
+ * parent's next choices (chunk slots, delayed-free slots, cache picks):
+ * sibling children handed out the same first address.  The child throws
+ * each batch away, so its next choice draws on libc's arc4random, which
+ * is fork-safe.  (A child made without libc's fork, by a raw clone(2),
+ * runs no handler and still repeats them.)
+ */
+static void
+otto_atfork_child(void)
+{
+	u_int i;
+
+	if (mopts.malloc_pool[1] != NULL)	/* pools set up */
+		for (i = 0; i < mopts.malloc_mutexes; i++)
+			mopts.malloc_pool[i]->rbytesused =
+			    sizeof(mopts.malloc_pool[i]->rbytes);
+	otto_atfork_release();
+}
+
 #if !defined(OTTO_NO_NOREPLACE) && !defined(MAP_EXCL) && \
     defined(MAP_FIXED_NOREPLACE)
 /* Does this kernel refuse MAP_FIXED | MAP_FIXED_NOREPLACE over a mapping? */
@@ -446,7 +467,7 @@ otto_init(void)
 		otto_map_fixed = otto_real_map_fixed;
 #endif
 	pthread_atfork(otto_atfork_prepare, otto_atfork_release,
-	    otto_atfork_release);
+	    otto_atfork_child);
 	/* The pools are set up on first use: otto_init_pools(). */
 	errno = saved_errno;
 }

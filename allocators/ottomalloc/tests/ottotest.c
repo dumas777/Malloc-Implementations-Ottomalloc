@@ -1635,6 +1635,49 @@ child_worker(void *arg)
 }
 
 /*
+ * OTTO FIX (#19), from obsdmalloc (OBM 5): each pool keeps a batch of up
+ * to 31 unused random bytes in its descriptor, which fork copies, so every
+ * child started out making its parent's next choices (chunk slots,
+ * delayed-free slots, cache picks).  Two siblings' first allocation must
+ * match only by chance: about 1 in 127 for a 32-byte chunk.
+ */
+static uintptr_t
+first_alloc_in_child(void)
+{
+	uintptr_t a = 0;
+	int fd[2], status;
+	pid_t pid;
+
+	CHECK(pipe(fd) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		a = (uintptr_t)otto_malloc(32);
+		(void)!write(fd[1], &a, sizeof(a));
+		_exit(0);
+	}
+	close(fd[1]);
+	CHECK(read(fd[0], &a, sizeof(a)) == sizeof(a));
+	close(fd[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return a;
+}
+
+static void
+t_fork_first_choices(void)
+{
+	int t, i, same = 0;
+
+	for (t = 0; t < 50; t++) {
+		for (i = 0; i < 1000 + t; i++)	/* batch partly used */
+			otto_free(otto_malloc(32));
+		if (first_alloc_in_child() == first_alloc_in_child())
+			same++;
+	}
+	CHECK(same <= 5);
+}
+
+/*
  * fork() while other threads hold malloc locks must not deadlock.  The
  * child runs as many threads as there can be pools, so between them they
  * take every pool lock a spinner might have held at fork time.
@@ -1869,6 +1912,7 @@ static const struct test tests[] = {
 	{ "threads_stress_F",	t_threads_stress,	OPT("F"), E_OK, NULL },
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
+	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
 };
 #define NTESTS	(sizeof(tests) / sizeof(tests[0]))
 
