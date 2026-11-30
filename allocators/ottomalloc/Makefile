@@ -73,6 +73,16 @@ tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_pattern.o \
 	    $(LIBS)
 
+# As if the kernel could not refuse to replace a mapping (NetBSD, Cygwin):
+# growing a block in place has only an address hint.
+tests/ottomalloc_hintonly.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -DOTTO_NO_NOREPLACE \
+	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+
+tests/ottotest_hintonly: tests/ottotest.c tests/ottomalloc_hintonly.o
+	$(CC) $(CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
+	    tests/ottomalloc_hintonly.o $(LIBS)
+
 tests/dlclose_test: tests/dlclose_test.c
 	$(CC) $(CFLAGS) -Wall -o $@ tests/dlclose_test.c
 
@@ -80,7 +90,8 @@ tests/dlclose_test: tests/dlclose_test.c
 tests/suid: tests/suid.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/suid.c ottomalloc.o $(LIBS)
 
-TESTS =		tests/ottotest tests/ottotest_pattern tests/opts_global \
+TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
+		tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/dlclose_test
 
 test: $(TESTS) libottomalloc.so tests/fuzz_ops
@@ -89,6 +100,9 @@ test: $(TESTS) libottomalloc.so tests/fuzz_ops
 	echo "--- again, uninitialised locals filled with a pattern"; \
 	./tests/ottotest_pattern | grep -v ' ok$$' || true; \
 	./tests/ottotest_pattern >/dev/null || rc=1; \
+	echo "--- again, as if mmap could not refuse to replace a mapping"; \
+	./tests/ottotest_hintonly | grep -v ' ok$$' || true; \
+	./tests/ottotest_hintonly >/dev/null || rc=1; \
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
@@ -151,7 +165,7 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 .PHONY: all test clean fuzz fuzz-libfuzzer tsan

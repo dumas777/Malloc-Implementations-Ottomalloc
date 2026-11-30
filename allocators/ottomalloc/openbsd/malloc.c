@@ -1887,6 +1887,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				STATS_INC(pool->cheap_realloc_tries);
 				q = MMAPA(hint, needed, MAP_FIXED |
 				    __MAP_NOREPLACE | pool->mmap_flag);
+				/*
+				 * OTTO FIX (#14): without a flag that refuses
+				 * to replace a mapping, the hint is only a
+				 * hint, and the kernel may map the pages
+				 * elsewhere.  They used to leak.
+				 */
+				if (q != MAP_FAILED && q != hint)
+					munmap(q, needed);
 				if (q == hint) {
 					STATS_ADD(pool->malloc_used, needed);
 					if (pool->malloc_junk == 2)

@@ -45,6 +45,12 @@ tests/ottotest.c.
     block were read, and the interior pointer could come back as live.
     It now aborts with "bogus pointer".
 
+#14 Growing a large block in place maps the pages after it with an
+    address that, without a flag refusing to replace a mapping (NetBSD,
+    Cygwin), is only a hint.  When something was already mapped there
+    the kernel put the pages elsewhere and they were never unmapped:
+    address space leaked on every such realloc.  They are now unmapped.
+
 (#3, #4, #8 and #11 are in ottomalloc.c / compat/, not in malloc.c.)
 
 --- a/malloc.c
@@ -153,7 +159,22 @@ tests/ottotest.c.
  	}
  
  	goldsz = oldsz;
-@@ -2036,9 +2078,11 @@
+@@ -1845,6 +1887,14 @@
+ 				STATS_INC(pool->cheap_realloc_tries);
+ 				q = MMAPA(hint, needed, MAP_FIXED |
+ 				    __MAP_NOREPLACE | pool->mmap_flag);
++				/*
++				 * OTTO FIX (#14): without a flag that refuses
++				 * to replace a mapping, the hint is only a
++				 * hint, and the kernel may map the pages
++				 * elsewhere.  They used to leak.
++				 */
++				if (q != MAP_FAILED && q != hint)
++					munmap(q, needed);
+ 				if (q == hint) {
+ 					STATS_ADD(pool->malloc_used, needed);
+ 					if (pool->malloc_junk == 2)
+@@ -2036,9 +2086,11 @@
  	if (p == NULL)
  		return omalloc(*argpool, newsize, 1);
  
@@ -168,7 +189,7 @@ tests/ottotest.c.
  	r = findpool(p, *argpool, &pool, &saved_function);
  
  	REALSIZE(sz, r);
-@@ -2060,12 +2104,34 @@
+@@ -2060,12 +2112,34 @@
  		if (sz - mopts.malloc_guard < oldsize)
  			wrterror(pool, "recorded size %zu < %zu",
  			    sz - mopts.malloc_guard, oldsize);
@@ -204,7 +225,7 @@ tests/ottotest.c.
  	newptr = omalloc(pool, newsize, 0);
  	if (newptr == NULL)
  		goto done;
-@@ -2076,7 +2142,14 @@
+@@ -2076,7 +2150,14 @@
  	} else
  		memcpy(newptr, p, newsize);
  
@@ -220,7 +241,7 @@ tests/ottotest.c.
  
  done:
  	if (*argpool != pool) {
-@@ -2220,6 +2293,7 @@
+@@ -2220,6 +2301,7 @@
  {
  	size_t psz;
  	void *p, *caller = NULL;
@@ -228,7 +249,7 @@ tests/ottotest.c.
  
  	/* If between half a page and a page, avoid MALLOC_MOVE. */
  	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
-@@ -2239,7 +2313,28 @@
+@@ -2239,7 +2321,28 @@
  				pof2 <<= 1;
  		} else
  			pof2 = sz;
@@ -258,7 +279,7 @@ tests/ottotest.c.
  	}
  
  	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
-@@ -2343,11 +2438,11 @@
+@@ -2343,11 +2446,11 @@
  		errno = EINVAL;
  		return NULL;
  	}

@@ -402,13 +402,65 @@ t_realloc_grows_in_place(void)
 			continue;	/* occupied; leak p and try again */
 		fill(p, sz, 5);
 		q = otto_realloc(p, 2 * sz);
+#if !defined(OTTO_TEST_HINT_ONLY)
+		/* with only a hint (ASLR may ignore it), moving is right */
 		CHECK(q == p);
-		CHECK(check_fill(q, sz, 5));
+#endif
+		CHECK(q != NULL && check_fill(q, sz, 5));
 		otto_free(q);
 		return;
 	}
 	CHECK(!"no block with free space after it");
 }
+
+#if defined(__linux__)
+/* Address space in use, from /proc/self/statm, in bytes. */
+static size_t
+vm_size(void)
+{
+	unsigned long pages = 0;
+	FILE *f = fopen("/proc/self/statm", "r");
+
+	CHECK(f != NULL);
+	CHECK(fscanf(f, "%lu", &pages) == 1);
+	fclose(f);
+	return pages * (size_t)sysconf(_SC_PAGESIZE);
+}
+
+/*
+ * OTTO FIX (#14), from obsdmalloc (OBM 1): growing a large block in place
+ * maps the pages after it.  Without a flag that refuses to replace a
+ * mapping (NetBSD, Cygwin, and tests/ottotest_hintonly), the address is
+ * only a hint, and when something is already mapped there the kernel puts
+ * the pages elsewhere.  Those pages leaked, on every such realloc.  Run
+ * with the page cache off ('<<<<<<<'), so freed blocks are really unmapped.
+ */
+static void
+t_realloc_hint_no_leak(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = 64 * 1024, before;
+	int i;
+
+	otto_free(otto_malloc(sz));
+	before = vm_size();
+	for (i = 0; i < 200; i++) {
+		unsigned char *p = otto_malloc(sz), *s, *q;
+
+		CHECK(p != NULL);
+		/* occupy the page right after the block, if it is free */
+		s = mmap(p + sz, pg, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+		fill(p, sz, 9);
+		q = otto_realloc(p, 2 * sz);
+		CHECK(q != NULL && check_fill(q, sz, 9));
+		otto_free(q);
+		if (s != MAP_FAILED)
+			munmap(s, pg);
+	}
+	/* 200 leaks would be 12.5 MiB */
+	CHECK(vm_size() < before + 2 * 1024 * 1024);
+}
+#endif
 
 static void
 t_memalign(void)
@@ -1355,6 +1407,10 @@ static const struct test tests[] = {
 	{ "realloc_null",	t_realloc_null,		NULL,	E_OK, NULL },
 	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL },
 	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL },
+#if defined(__linux__)
+	{ "realloc_hint_no_leak", t_realloc_hint_no_leak, OPT("<<<<<<<"),
+	    E_OK, NULL },
+#endif
 	{ "memalign",		t_memalign,		NULL,	E_OK, NULL },
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },

@@ -207,8 +207,14 @@ otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
  *   Others:  no such flag; MAP_FIXED is dropped, turning the call into a
  *            hint that malloc.c already handles when the kernel ignores it.
  * malloc.c uses MAP_FIXED nowhere else.
+ *   -DOTTO_NO_NOREPLACE (tests/ottotest_hintonly) takes the "Others" path
+ *            on any system, so that path gets tested where it isn't native.
  */
-#if defined(MAP_EXCL)
+#if defined(OTTO_NO_NOREPLACE)
+#undef MAP_FIXED
+#define MAP_FIXED		0
+#define __MAP_NOREPLACE		0
+#elif defined(MAP_EXCL)
 #define __MAP_NOREPLACE		MAP_EXCL
 #else
 static const int otto_real_map_fixed = MAP_FIXED;
@@ -383,7 +389,8 @@ otto_atfork_release(void)
 	pthread_mutex_unlock(&otto_init_lock);
 }
 
-#if !defined(MAP_EXCL) && defined(MAP_FIXED_NOREPLACE)
+#if !defined(OTTO_NO_NOREPLACE) && !defined(MAP_EXCL) && \
+    defined(MAP_FIXED_NOREPLACE)
 /* Does this kernel refuse MAP_FIXED | MAP_FIXED_NOREPLACE over a mapping? */
 static int
 otto_noreplace_works(void)
@@ -422,7 +429,8 @@ otto_init(void)
 		    __progname, (unsigned long)MALLOC_PAGESIZE, pg);
 		abort();
 	}
-#if !defined(MAP_EXCL) && defined(MAP_FIXED_NOREPLACE)
+#if !defined(OTTO_NO_NOREPLACE) && !defined(MAP_EXCL) && \
+    defined(MAP_FIXED_NOREPLACE)
 	if (otto_noreplace_works())
 		otto_map_fixed = otto_real_map_fixed;
 #endif
