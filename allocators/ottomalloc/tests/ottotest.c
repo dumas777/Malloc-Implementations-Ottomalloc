@@ -1635,6 +1635,61 @@ child_worker(void *arg)
 }
 
 /*
+ * OTTO FIX (#21), from obsdmalloc: a detected error must abort even in a
+ * thread with a cancellation request pending.  The diagnostic is written
+ * with dprintf, a cancellation point, and acting on the request there
+ * would end the thread instead -- with a pool lock held, and the error
+ * ignored.
+ */
+static void *
+cancelled_double_free(void *arg)
+{
+	char *p = arg;
+
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	otto_free(p);
+	otto_free(p);
+	return NULL;
+}
+
+static void
+t_cancel_during_error(void)
+{
+	pthread_t t;
+
+	CHECK(pthread_create(&t, NULL, cancelled_double_free,
+	    otto_malloc(32)) == 0);
+	pthread_join(t, NULL);
+	sleep(1);			/* not reached if the error aborted */
+}
+
+/*
+ * ... and the first allocation, which sets up the pools under a lock and
+ * reads the options file (open and read are cancellation points), must
+ * not end the thread there: the lock would stay held, and every later
+ * first allocation would hang.
+ */
+static void *
+cancelled_first_alloc(void *arg)
+{
+	(void)arg;
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	otto_free(otto_malloc(32));
+	return NULL;
+}
+
+static void
+t_cancel_during_setup(void)
+{
+	pthread_t t;
+
+	alarm(10);			/* a hang fails the test */
+	CHECK(pthread_create(&t, NULL, cancelled_first_alloc, NULL) == 0);
+	pthread_join(t, NULL);
+	otto_free(otto_malloc(32));
+}
+
+/*
  * OTTO FIX (#19), from obsdmalloc (OBM 5): each pool keeps a batch of up
  * to 31 unused random bytes in its descriptor, which fork copies, so every
  * child started out making its parent's next choices (chunk slots,
@@ -1913,6 +1968,9 @@ static const struct test tests[] = {
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
+	{ "cancel_during_error", t_cancel_during_error, NULL,	E_ABORT,
+	    "double free" },
+	{ "cancel_during_setup", t_cancel_during_setup, NULL,	E_OK, NULL },
 };
 #define NTESTS	(sizeof(tests) / sizeof(tests[0]))
 

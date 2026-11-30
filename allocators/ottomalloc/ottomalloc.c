@@ -266,9 +266,43 @@ otto_getenv(const char *name)
 
 void	_malloc_init(int);
 
+/*
+ * OTTO FIX (#21): malloc.c reports errors (wrterror) and warnings with
+ * dprintf, a cancellation point.  A thread with a cancellation request
+ * pending would end there instead of aborting: with a pool lock held,
+ * and the error ignored.  These wrappers write with cancellation off.
+ */
+static int
+otto_vdprintf(int fd, const char *fmt, va_list ap)
+{
+	int old, r;
+
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
+	r = vdprintf(fd, fmt, ap);
+	(void)pthread_setcancelstate(old, NULL);
+	return r;
+}
+
+static int
+otto_dprintf(int fd, const char *fmt, ...)
+{
+	va_list ap;
+	int r;
+
+	va_start(ap, fmt);
+	r = otto_vdprintf(fd, fmt, ap);
+	va_end(ap);
+	return r;
+}
+#define dprintf			otto_dprintf
+#define vdprintf		otto_vdprintf
+
 /* ------------------------------------------------------------------ */
 
 #include "openbsd/malloc.c"
+
+#undef dprintf
+#undef vdprintf
 
 /* ------------------------------------------------------------------ */
 /* Glue                                                               */
@@ -492,14 +526,21 @@ static atomic_int otto_ready;
 static void
 otto_init_pools(void)
 {
-	int saved_errno = errno;
+	int saved_errno = errno, cancel;
 
+	/*
+	 * OTTO FIX (#21): setup reads the options file (open, read: both
+	 * cancellation points) under otto_init_lock; a thread cancelled
+	 * there would leave it held for good.
+	 */
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
 	pthread_mutex_lock(&otto_init_lock);
 	if (!atomic_load_explicit(&otto_ready, memory_order_relaxed)) {
 		_malloc_init(1);
 		atomic_store_explicit(&otto_ready, 1, memory_order_release);
 	}
 	pthread_mutex_unlock(&otto_init_lock);
+	(void)pthread_setcancelstate(cancel, NULL);
 	errno = saved_errno;
 }
 
