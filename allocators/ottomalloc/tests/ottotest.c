@@ -880,6 +880,65 @@ t_recallocarray_after_free(void)
 	(void)otto_recallocarray(p, 32, 33, 1);
 }
 
+/*
+ * OTTO FIX (#12), from obsdmalloc (OBM 6): recallocarray() with equal old
+ * and new sizes returned p at once, before any check: a freed (or never
+ * allocated) pointer came back as live, and a freed large block could
+ * then be handed out twice.  Upstream behaviour.
+ */
+static void
+t_recallocarray_same_size(void)
+{
+	char *p = otto_calloc(1, 100), *q;
+
+	memset(p, 7, 100);
+	q = otto_recallocarray(p, 100, 100, 1);
+	CHECK(q == p && q[99] == 7);
+	otto_free(q);
+}
+
+static void
+t_recallocarray_same_freed_small(void)
+{
+	char *keep = otto_malloc(32), *p = otto_malloc(32);
+
+	otto_free(p);
+	(void)otto_recallocarray(p, 32, 32, 1);
+	otto_free(keep);
+}
+
+static void
+t_recallocarray_same_freed_large(void)
+{
+	char *p = otto_malloc(100000);
+
+	otto_free(p);
+	(void)otto_recallocarray(p, 100000, 100000, 1);
+}
+
+/* a block moved to its page's end, passed by its page's start */
+static void
+t_recallocarray_same_page_start(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = pg - 100;
+	char *p = otto_malloc(n);
+	char *page = (char *)((uintptr_t)p & ~(uintptr_t)(pg - 1));
+
+	CHECK(p != NULL);
+	if (page == p)		/* not moved: nothing to test */
+		exit(42);
+	(void)otto_recallocarray(page, n, n, 1);
+}
+
+static void
+t_recallocarray_same_stack(void)
+{
+	char buf[64];
+
+	otto_free(otto_malloc(1));
+	(void)otto_recallocarray(buf, 8, 8, 1);
+}
+
 #if defined(__linux__)
 /* Is every mapping that contains [p, p+len) marked "dd" (no dump)? */
 static int
@@ -1329,6 +1388,18 @@ static const struct test tests[] = {
 	    "double free" },
 	{ "recallocarray_after_free", t_recallocarray_after_free, NULL,
 	    E_ABORT, "double free" },
+	{ "recallocarray_same_size", t_recallocarray_same_size, NULL, E_OK,
+	    NULL },
+	{ "recallocarray_same_size_C", t_recallocarray_same_size, OPT("C"),
+	    E_OK, NULL },
+	{ "recallocarray_same_freed_small", t_recallocarray_same_freed_small,
+	    NULL, E_ABORT, "double free" },
+	{ "recallocarray_same_freed_large", t_recallocarray_same_freed_large,
+	    NULL, E_ABORT, "bogus pointer" },
+	{ "recallocarray_same_stack", t_recallocarray_same_stack, NULL,
+	    E_ABORT, "bogus pointer" },
+	{ "recallocarray_same_page_start", t_recallocarray_same_page_start,
+	    NULL, E_ABORT, "bogus pointer" },
 #if defined(__linux__)
 	{ "conceal_nodump",	t_conceal_nodump,	NULL,	E_OK, NULL },
 #endif

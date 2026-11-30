@@ -2071,9 +2071,11 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 	if (p == NULL)
 		return omalloc(*argpool, newsize, 1);
 
-	if (oldsize == newsize)
-		return p;
-
+	/*
+	 * OTTO FIX (#12): upstream returned p here when oldsize == newsize,
+	 * before any of the checks below: a freed or bogus pointer came
+	 * back as live.  That case now returns after them.
+	 */
 	r = findpool(p, *argpool, &pool, &saved_function);
 
 	REALSIZE(sz, r);
@@ -2110,6 +2112,17 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 			wrterror(pool,
 			    "recorded size %zu inconsistent with %zu",
 			    sz - mopts.malloc_guard, oldsize);
+	}
+
+	if (oldsize == newsize) {	/* OTTO FIX (#12): a live block only */
+		if (sz <= MALLOC_MAXCHUNK) {
+			find_chunknum(pool, (struct chunk_info *)r->size, p, 0);
+			check_delayed(pool, p, "double free");
+		} else if (!MALLOC_MOVE_COND(sz) ? r->p != p :
+		    p != MALLOC_MOVE(r->p, sz))
+			wrterror(pool, "bogus pointer %p", p);
+		newptr = p;
+		goto done;
 	}
 
 	newptr = omalloc(pool, newsize, 0);

@@ -36,7 +36,11 @@ tests/ottotest.c.
     with the thread holding it (ThreadSanitizer).  Only the function name
     in error messages could be wrong.
 
-(#3, #4 and #8 are in ottomalloc.c / compat/, not in malloc.c.)
+#12 recallocarray() with equal old and new sizes returned p before any
+    check, so a freed or bogus pointer came back as live (and a freed
+    large block could be handed out twice).  It is now validated first.
+
+(#3, #4, #8 and #11 are in ottomalloc.c / compat/, not in malloc.c.)
 
 --- a/malloc.c
 +++ b/malloc.c
@@ -133,7 +137,22 @@ tests/ottotest.c.
  		if (DO_STATS || mopts.chunk_canaries) {
  			info = (struct chunk_info *)r->size;
  			chunknum = find_chunknum(pool, info, p, 0);
-@@ -2060,7 +2095,18 @@
+@@ -2036,9 +2071,11 @@
+ 	if (p == NULL)
+ 		return omalloc(*argpool, newsize, 1);
+ 
+-	if (oldsize == newsize)
+-		return p;
+-
++	/*
++	 * OTTO FIX (#12): upstream returned p here when oldsize == newsize,
++	 * before any of the checks below: a freed or bogus pointer came
++	 * back as live.  That case now returns after them.
++	 */
+ 	r = findpool(p, *argpool, &pool, &saved_function);
+ 
+ 	REALSIZE(sz, r);
+@@ -2060,12 +2097,34 @@
  		if (sz - mopts.malloc_guard < oldsize)
  			wrterror(pool, "recorded size %zu < %zu",
  			    sz - mopts.malloc_guard, oldsize);
@@ -153,7 +172,23 @@ tests/ottotest.c.
  			wrterror(pool,
  			    "recorded size %zu inconsistent with %zu",
  			    sz - mopts.malloc_guard, oldsize);
-@@ -2076,7 +2122,14 @@
+ 	}
+ 
++	if (oldsize == newsize) {	/* OTTO FIX (#12): a live block only */
++		if (sz <= MALLOC_MAXCHUNK) {
++			find_chunknum(pool, (struct chunk_info *)r->size, p, 0);
++			check_delayed(pool, p, "double free");
++		} else if (!MALLOC_MOVE_COND(sz) ? r->p != p :
++		    p != MALLOC_MOVE(r->p, sz))
++			wrterror(pool, "bogus pointer %p", p);
++		newptr = p;
++		goto done;
++	}
++
+ 	newptr = omalloc(pool, newsize, 0);
+ 	if (newptr == NULL)
+ 		goto done;
+@@ -2076,7 +2135,14 @@
  	} else
  		memcpy(newptr, p, newsize);
  
@@ -169,7 +204,7 @@ tests/ottotest.c.
  
  done:
  	if (*argpool != pool) {
-@@ -2220,6 +2273,7 @@
+@@ -2220,6 +2286,7 @@
  {
  	size_t psz;
  	void *p, *caller = NULL;
@@ -177,7 +212,7 @@ tests/ottotest.c.
  
  	/* If between half a page and a page, avoid MALLOC_MOVE. */
  	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
-@@ -2239,7 +2293,28 @@
+@@ -2239,7 +2306,28 @@
  				pof2 <<= 1;
  		} else
  			pof2 = sz;
@@ -207,7 +242,7 @@ tests/ottotest.c.
  	}
  
  	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
-@@ -2343,11 +2418,11 @@
+@@ -2343,11 +2431,11 @@
  		errno = EINVAL;
  		return NULL;
  	}
