@@ -64,6 +64,13 @@ tests/ottotest.c.
     with the key in the read-only options; it still avoids 0 and the
     junk values.
 
+#17 With canaries, realloc() copied the old chunk's canary bytes into
+    the new block, and growing a block in place (or within its bucket or
+    pages) left them readable.  Readable canary bytes help forge an
+    overflow that keeps them.  Only the requested bytes are copied now,
+    and old canary bytes are overwritten with junk before they could
+    become data.
+
 (#3, #4, #8 and #11 are in ottomalloc.c / compat/, not in malloc.c.)
 
 --- a/malloc.c
@@ -307,7 +314,7 @@ tests/ottotest.c.
  	d->func = "freezero";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -1775,7 +1853,7 @@
+@@ -1775,11 +1853,30 @@
  	}
  	ofree(&d, ptr, 1, 1, sz);
  	d->active--;
@@ -316,7 +323,39 @@ tests/ottotest.c.
  	errno = saved_errno;
  }
  DEF_WEAK(freezero);
-@@ -1804,10 +1882,18 @@
+ 
++/*
++ * OTTO FIX (#17): a block that grows or moves in place would make its old
++ * canary readable as data, and a canary that can be read can be forged
++ * (it depends only on its address and the key, #16).  Overwrite it with
++ * junk first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
++ */
++static inline void
++hide_canary(void *p, size_t from, size_t end)
++{
++	size_t n;
++
++	if (!mopts.chunk_canaries || from >= end)
++		return;
++	n = end - from;
++	if (n > CHUNK_CHECK_LENGTH)
++		n = CHUNK_CHECK_LENGTH;
++	memset((char *)p + from, SOME_JUNK, n);
++}
++
+ static void *
+ orealloc(struct dir_info **argpool, void *p, size_t newsz)
+ {
+@@ -1787,7 +1884,7 @@
+ 	struct dir_info *pool;
+ 	const char *saved_function;
+ 	struct chunk_info *info;
+-	size_t oldsz, goldsz, gnewsz;
++	size_t oldsz, goldsz, gnewsz, datasz;
+ 	void *q, *ret;
+ 	uint32_t chunknum;
+ 	int forced;
+@@ -1804,10 +1901,18 @@
  
  	REALSIZE(oldsz, r);
  	if (oldsz <= MALLOC_MAXCHUNK) {
@@ -335,7 +374,22 @@ tests/ottotest.c.
  	}
  
  	goldsz = oldsz;
-@@ -1845,6 +1931,14 @@
+@@ -1816,6 +1921,14 @@
+ 			wrterror(pool, "guard size");
+ 		oldsz -= mopts.malloc_guard;
+ 	}
++	/*
++	 * OTTO FIX (#17): how much of the block is data: with canaries,
++	 * what was asked for, not the slot, which ends in canary bytes.
++	 */
++	if (oldsz <= MALLOC_MAXCHUNK && mopts.chunk_canaries && oldsz > 0)
++		datasz = info->bits[info->offset + chunknum];
++	else
++		datasz = oldsz;
+ 
+ 	gnewsz = newsz;
+ 	if (gnewsz > MALLOC_MAXCHUNK)
+@@ -1845,6 +1958,14 @@
  				STATS_INC(pool->cheap_realloc_tries);
  				q = MMAPA(hint, needed, MAP_FIXED |
  				    __MAP_NOREPLACE | pool->mmap_flag);
@@ -350,7 +404,57 @@ tests/ottotest.c.
  				if (q == hint) {
  					STATS_ADD(pool->malloc_used, needed);
  					if (pool->malloc_junk == 2)
-@@ -1983,7 +2077,7 @@
+@@ -1852,9 +1973,11 @@
+ 					r->size = gnewsz;
+ 					if (r->p != p) {
+ 						/* old pointer is moved */
+-						memmove(r->p, p, oldsz);
++						memmove(r->p, p, datasz);
+ 						p = r->p;
+-					}
++					} else		/* OTTO FIX (#17) */
++						hide_canary(p, datasz, roldsz -
++						    mopts.malloc_guard);
+ 					if (mopts.chunk_canaries)
+ 						fill_canary(p, newsz,
+ 						    PAGEROUND(newsz));
+@@ -1890,11 +2013,14 @@
+ 			/* number of pages remains the same */
+ 			void *pp = r->p;
+ 
++			if (p == r->p)		/* OTTO FIX (#17) */
++				hide_canary(p, datasz, roldsz -
++				    mopts.malloc_guard);
+ 			r->size = gnewsz;
+ 			if (MALLOC_MOVE_COND(gnewsz))
+ 				pp = MALLOC_MOVE(r->p, gnewsz);
+ 			if (p != pp) {
+-				memmove(pp, p, oldsz < newsz ? oldsz : newsz);
++				memmove(pp, p, datasz < newsz ? datasz : newsz);
+ 				p = pp;
+ 			}
+ 			if (p == r->p) {
+@@ -1917,6 +2043,8 @@
+ 		if (pool->malloc_junk == 2)
+ 			memset((char *)p + newsz, SOME_JUNK, oldsz - newsz);
+ 		if (mopts.chunk_canaries) {
++			/* OTTO FIX (#17) */
++			hide_canary(p, datasz, B2SIZE(info->bucket));
+ 			info->bits[info->offset + chunknum] = newsz;
+ 			fill_canary(p, newsz, B2SIZE(info->bucket));
+ 		}
+@@ -1930,8 +2058,8 @@
+ 			ret = NULL;
+ 			goto done;
+ 		}
+-		if (newsz != 0 && oldsz != 0)
+-			memcpy(q, p, oldsz < newsz ? oldsz : newsz);
++		if (newsz != 0 && datasz != 0)		/* OTTO FIX (#17) */
++			memcpy(q, p, datasz < newsz ? datasz : newsz);
+ 		ofree(&pool, p, 0, 0, 0);
+ 		ret = q;
+ 	} else {
+@@ -1983,7 +2111,7 @@
  	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    nmemb > 0 && SIZE_MAX / nmemb < size) {
  		d->active--;
@@ -359,7 +463,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2009,7 +2103,7 @@
+@@ -2009,7 +2137,7 @@
  	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    nmemb > 0 && SIZE_MAX / nmemb < size) {
  		d->active--;
@@ -368,7 +472,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2036,9 +2130,11 @@
+@@ -2036,9 +2164,11 @@
  	if (p == NULL)
  		return omalloc(*argpool, newsize, 1);
  
@@ -383,7 +487,7 @@ tests/ottotest.c.
  	r = findpool(p, *argpool, &pool, &saved_function);
  
  	REALSIZE(sz, r);
-@@ -2060,12 +2156,34 @@
+@@ -2060,12 +2190,34 @@
  		if (sz - mopts.malloc_guard < oldsize)
  			wrterror(pool, "recorded size %zu < %zu",
  			    sz - mopts.malloc_guard, oldsize);
@@ -419,7 +523,7 @@ tests/ottotest.c.
  	newptr = omalloc(pool, newsize, 0);
  	if (newptr == NULL)
  		goto done;
-@@ -2076,7 +2194,14 @@
+@@ -2076,7 +2228,14 @@
  	} else
  		memcpy(newptr, p, newsize);
  
@@ -435,7 +539,7 @@ tests/ottotest.c.
  
  done:
  	if (*argpool != pool) {
-@@ -2156,7 +2281,7 @@
+@@ -2156,7 +2315,7 @@
  	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
  		d->active--;
@@ -444,7 +548,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2168,7 +2293,7 @@
+@@ -2168,7 +2327,7 @@
  		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
  			d->active--;
@@ -453,7 +557,7 @@ tests/ottotest.c.
  			errno = EINVAL;
  			return NULL;
  		}
-@@ -2220,6 +2345,7 @@
+@@ -2220,6 +2379,7 @@
  {
  	size_t psz;
  	void *p, *caller = NULL;
@@ -461,7 +565,7 @@ tests/ottotest.c.
  
  	/* If between half a page and a page, avoid MALLOC_MOVE. */
  	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
-@@ -2239,7 +2365,28 @@
+@@ -2239,7 +2399,28 @@
  				pof2 <<= 1;
  		} else
  			pof2 = sz;
@@ -491,7 +595,7 @@ tests/ottotest.c.
  	}
  
  	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
-@@ -2305,7 +2452,7 @@
+@@ -2305,7 +2486,7 @@
  		_malloc_init(0);
  		d = getpool();
  	}
@@ -500,7 +604,7 @@ tests/ottotest.c.
  	d->func = "posix_memalign";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -2314,7 +2461,7 @@
+@@ -2314,7 +2495,7 @@
  	SET_CALLER(d, caller(d));
  	r = omemalign(d, alignment, size, 0);
  	d->active--;
@@ -509,7 +613,7 @@ tests/ottotest.c.
  	if (r == NULL) {
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
-@@ -2343,11 +2490,11 @@
+@@ -2343,11 +2524,11 @@
  		errno = EINVAL;
  		return NULL;
  	}

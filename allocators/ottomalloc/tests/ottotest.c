@@ -1064,8 +1064,7 @@ t_recallocarray_same_page_start(void)
 	char *page = (char *)((uintptr_t)p & ~(uintptr_t)(pg - 1));
 
 	CHECK(p != NULL);
-	if (page == p)		/* not moved: nothing to test */
-		exit(42);
+	CHECK(page != p);	/* such sizes move to the page's end */
 	(void)otto_recallocarray(page, n, n, 1);
 }
 
@@ -1247,6 +1246,95 @@ static void
 t_canary_copy_large(void)
 {
 	canary_copy(5000);
+}
+
+/*
+ * OTTO FIX (#17), from obsdmalloc (OBM 9): with canaries, realloc()
+ * copied the old chunk's canary bytes into the new block, and growing a
+ * block in place exposed them: readable canary bytes help forge an
+ * overflow that keeps them.  A canary byte is never 0 or a junk byte
+ * (#16), so the bytes past the old request must be only those.
+ */
+static int
+no_canary_bytes(const unsigned char *p, size_t from, size_t to)
+{
+	for (; from < to; from++)
+		if (p[from] != 0 && p[from] != 0xdb && p[from] != 0xdf)
+			return 0;
+	return 1;
+}
+
+static void
+t_realloc_no_canary_leak(void)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		unsigned char *a = otto_malloc(10), *b;
+
+		memset(a, 0, 10);
+		b = otto_realloc(a, 40);		/* a new chunk */
+		CHECK(b != NULL && no_canary_bytes(b, 10, 40));
+		otto_free(b);
+		a = otto_malloc(20);
+		memset(a, 0, 20);
+		b = otto_realloc(a, 30);		/* in place, same bucket */
+		CHECK(b != NULL && no_canary_bytes(b, 20, 30));
+		otto_free(b);
+	}
+}
+
+/* ... nor when a large block grows within its pages */
+static void
+t_realloc_no_canary_leak_large(void)
+{
+	int i;
+
+	for (i = 0; i < 50; i++) {
+		unsigned char *a = otto_malloc(5000), *b;
+
+		memset(a, 0, 5000);
+		b = otto_realloc(a, 6000);		/* same two pages */
+		CHECK(b != NULL && no_canary_bytes(b, 5000, 6000));
+		otto_free(b);
+	}
+}
+
+/* ... nor when a large block grows in place into the pages after it */
+static void
+t_realloc_no_canary_leak_grow(void)
+{
+	size_t sz = 64 * 1024, n = sz - 100;
+	int try;
+
+	(void)otto_malloc(1);
+	for (try = 0; try < 256; try++) {
+		unsigned char *p, *q, *r;
+
+		/* make room after the block, as realloc_in_place does */
+		r = mmap(NULL, 3 * sz, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		CHECK(r != MAP_FAILED);
+		munmap(r, 2 * sz);
+		p = otto_malloc(n);
+		CHECK(p != NULL);
+		munmap(r + 2 * sz, sz);
+		q = mmap(p + sz, sz, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		CHECK(q != MAP_FAILED);
+		munmap(q, sz);
+		if (q != p + sz)
+			continue;
+		memset(p, 0, n);
+		q = otto_realloc(p, 2 * sz);
+		CHECK(q != NULL);
+		/* moved (a hint the kernel ignored): nothing was exposed */
+		if (q == p)
+			CHECK(no_canary_bytes(q, n, sz));
+		otto_free(q);
+		return;
+	}
+	CHECK(!"no block with free space after it");
 }
 
 /* An overflow writing one value over the whole canary is caught too. */
@@ -1637,6 +1725,12 @@ static const struct test tests[] = {
 	    "canary corrupted" },
 	{ "canary_uniform_overwrite", t_canary_uniform_overwrite, OPT("C"),
 	    E_ABORT, "canary corrupted" },
+	{ "realloc_no_canary_leak", t_realloc_no_canary_leak, OPT("C"), E_OK,
+	    NULL },
+	{ "realloc_no_canary_leak_large", t_realloc_no_canary_leak_large,
+	    OPT("C"), E_OK, NULL },
+	{ "realloc_no_canary_leak_grow", t_realloc_no_canary_leak_grow,
+	    OPT("C"), E_OK, NULL },
 	{ "freezero_short",	t_freezero_short,	OPT("C"), E_ABORT,
 	    "recorded size" },
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,

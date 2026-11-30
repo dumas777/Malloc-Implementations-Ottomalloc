@@ -1858,6 +1858,25 @@ freezero(void *ptr, size_t sz)
 }
 DEF_WEAK(freezero);
 
+/*
+ * OTTO FIX (#17): a block that grows or moves in place would make its old
+ * canary readable as data, and a canary that can be read can be forged
+ * (it depends only on its address and the key, #16).  Overwrite it with
+ * junk first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
+ */
+static inline void
+hide_canary(void *p, size_t from, size_t end)
+{
+	size_t n;
+
+	if (!mopts.chunk_canaries || from >= end)
+		return;
+	n = end - from;
+	if (n > CHUNK_CHECK_LENGTH)
+		n = CHUNK_CHECK_LENGTH;
+	memset((char *)p + from, SOME_JUNK, n);
+}
+
 static void *
 orealloc(struct dir_info **argpool, void *p, size_t newsz)
 {
@@ -1865,7 +1884,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 	struct dir_info *pool;
 	const char *saved_function;
 	struct chunk_info *info;
-	size_t oldsz, goldsz, gnewsz;
+	size_t oldsz, goldsz, gnewsz, datasz;
 	void *q, *ret;
 	uint32_t chunknum;
 	int forced;
@@ -1902,6 +1921,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			wrterror(pool, "guard size");
 		oldsz -= mopts.malloc_guard;
 	}
+	/*
+	 * OTTO FIX (#17): how much of the block is data: with canaries,
+	 * what was asked for, not the slot, which ends in canary bytes.
+	 */
+	if (oldsz <= MALLOC_MAXCHUNK && mopts.chunk_canaries && oldsz > 0)
+		datasz = info->bits[info->offset + chunknum];
+	else
+		datasz = oldsz;
 
 	gnewsz = newsz;
 	if (gnewsz > MALLOC_MAXCHUNK)
@@ -1946,9 +1973,11 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					r->size = gnewsz;
 					if (r->p != p) {
 						/* old pointer is moved */
-						memmove(r->p, p, oldsz);
+						memmove(r->p, p, datasz);
 						p = r->p;
-					}
+					} else		/* OTTO FIX (#17) */
+						hide_canary(p, datasz, roldsz -
+						    mopts.malloc_guard);
 					if (mopts.chunk_canaries)
 						fill_canary(p, newsz,
 						    PAGEROUND(newsz));
@@ -1984,11 +2013,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			/* number of pages remains the same */
 			void *pp = r->p;
 
+			if (p == r->p)		/* OTTO FIX (#17) */
+				hide_canary(p, datasz, roldsz -
+				    mopts.malloc_guard);
 			r->size = gnewsz;
 			if (MALLOC_MOVE_COND(gnewsz))
 				pp = MALLOC_MOVE(r->p, gnewsz);
 			if (p != pp) {
-				memmove(pp, p, oldsz < newsz ? oldsz : newsz);
+				memmove(pp, p, datasz < newsz ? datasz : newsz);
 				p = pp;
 			}
 			if (p == r->p) {
@@ -2011,6 +2043,8 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		if (pool->malloc_junk == 2)
 			memset((char *)p + newsz, SOME_JUNK, oldsz - newsz);
 		if (mopts.chunk_canaries) {
+			/* OTTO FIX (#17) */
+			hide_canary(p, datasz, B2SIZE(info->bucket));
 			info->bits[info->offset + chunknum] = newsz;
 			fill_canary(p, newsz, B2SIZE(info->bucket));
 		}
@@ -2024,8 +2058,8 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			ret = NULL;
 			goto done;
 		}
-		if (newsz != 0 && oldsz != 0)
-			memcpy(q, p, oldsz < newsz ? oldsz : newsz);
+		if (newsz != 0 && datasz != 0)		/* OTTO FIX (#17) */
+			memcpy(q, p, datasz < newsz ? datasz : newsz);
 		ofree(&pool, p, 0, 0, 0);
 		ret = q;
 	} else {
