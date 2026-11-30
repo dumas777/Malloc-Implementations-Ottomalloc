@@ -13,6 +13,9 @@ The current OpenBSD `malloc(3)` (Otto Moerbeek's allocator), packaged as a libra
 cd allocators/ottomalloc
 make            # libottomalloc.a, libottomalloc.so
 make test                     # unit tests, regression replays
+make gnu-test                 # clean, then test with gcc and GNU binutils
+make llvm-test                # clean, then test with clang and LLVM tools
+make install                  # PREFIX=/usr/local, DESTDIR
 make fuzz CC=clang            # op-sequence fuzzer under ASan+UBSan
 make fuzz-libfuzzer CC=clang  # coverage-guided fuzzing
 make tsan CC=clang            # data races under ThreadSanitizer
@@ -30,6 +33,28 @@ The option letters are OpenBSD's (see its `malloc(3)`), read from:
 3. `const char *const otto_malloc_options = "...";` defined in the program.
 
 Every detected error is fatal: the library prints a diagnostic and calls `abort()`.
+
+### The options file
+
+`/etc/ottomalloc.conf` sets options for every program that uses ottomalloc. It takes the place of OpenBSD's `vm.malloc_conf` sysctl, but its format is simpler: the first line is just the option letters, exactly as you would write them in `OTTO_MALLOC_OPTIONS`. There is no `vm.malloc_conf=` prefix and no `KEY=value` syntax, and any lines after the first are ignored.
+
+For example, to turn on canaries, guard pages and more junk filling for everything (as root):
+
+```sh
+printf 'CGJ\n' > /etc/ottomalloc.conf
+chown root /etc/ottomalloc.conf
+chmod 644 /etc/ottomalloc.conf
+```
+
+The file then contains this one line:
+
+```
+CGJ
+```
+
+Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take effect, but every program prints a "malloc() warning: unknown char in MALLOC_OPTIONS" line for each of the other characters. (Two of them are option letters: `c`, which `C` overrides here, and `f`, which is the default anyway.)
+
+The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is silently ignored, because anyone who could write it could weaken every program, set-user-ID ones included.
 
 ## Acknowledgements
 

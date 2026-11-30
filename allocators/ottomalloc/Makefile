@@ -3,6 +3,9 @@
 #
 #   make            build libottomalloc.a and libottomalloc.so
 #   make test       build and run the test suite
+#   make gnu-test   clean, then test with gcc, ar, nm and ld.bfd
+#   make llvm-test  clean, then test with clang, llvm-ar, llvm-nm and lld
+#   make install    PREFIX (default /usr/local), DESTDIR
 #   make clean
 #
 # malloc.c is compiled for one page size, which must equal the page size of
@@ -12,12 +15,21 @@
 
 CC ?=		cc
 CFLAGS ?=	-O2 -g
+AR ?=		ar
+NM ?=		nm
+PREFIX ?=	/usr/local
 OTTO_PAGE_SHIFT != sh ./pageshift.sh
 OTTO_WRONG_SHIFT != sh ./pageshift.sh wrong
 # malloc.c type-puns pointers (*(uintptr_t *)&p), hence no strict aliasing.
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
-		-Icompat
+		-Icompat $(HARDEN_CFLAGS)
+# Compiler hardening (gcc and clang both have these).  Override with
+# HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
+HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
+		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+HARDEN_ON !=	[ -n "$(HARDEN_CFLAGS)" ] && echo 1 || echo 0
+HARDEN_LDFLAGS = -Wl,-z,relro -Wl,-z,now
 LIBS =		-lpthread
 
 SRCS =		ottomalloc.c openbsd/malloc.c compat/thread_private.h \
@@ -31,10 +43,17 @@ ottomalloc.o: $(SRCS)
 
 libottomalloc.a: ottomalloc.o
 	rm -f $@
-	ar rcs $@ ottomalloc.o
+	$(AR) rcs $@ ottomalloc.o
 
 libottomalloc.so: ottomalloc.o
-	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ ottomalloc.o $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) -shared -o $@ ottomalloc.o \
+	    $(LIBS)
+
+install: all
+	install -d -m 755 $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
+	install -m 644 ottomalloc.h $(DESTDIR)$(PREFIX)/include/
+	install -m 644 libottomalloc.a $(DESTDIR)$(PREFIX)/lib/
+	install -m 755 libottomalloc.so $(DESTDIR)$(PREFIX)/lib/
 
 # --- tests ---------------------------------------------------------------
 
@@ -103,7 +122,7 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/dlclose_test
 
-test: $(TESTS) libottomalloc.so tests/fuzz_ops
+test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops
 	@rc=0; \
 	./tests/ottotest || rc=1; \
 	echo "--- again, uninitialised locals filled with a pattern"; \
@@ -115,7 +134,9 @@ test: $(TESTS) libottomalloc.so tests/fuzz_ops
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
-	sh tests/check_exports.sh libottomalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_exports.sh libottomalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
+	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
 	sh tests/replay.sh tests/fuzz_ops || rc=1; \
 	exit $$rc
@@ -135,7 +156,7 @@ FUZZ_SECS =	30
 FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
 
 tests/ottomalloc_san.o: $(SRCS)
-	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OTTO_CFLAGS) \
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OTTO_CFLAGS) -U_FORTIFY_SOURCE \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
 tests/fuzz_ops: tests/fuzz_ops.c tests/ottomalloc_san.o
@@ -155,7 +176,7 @@ fuzz: tests/fuzz_ops
 # Data races: the threaded fuzz driver under ThreadSanitizer (clang or gcc);
 # TSan exits non-zero on any report.
 tests/fuzz_ops_tsan: tests/fuzz_ops.c $(SRCS)
-	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OTTO_CFLAGS) \
+	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OTTO_CFLAGS) -U_FORTIFY_SOURCE \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -o $@ tests/fuzz_ops.c \
 	    ottomalloc.c $(LIBS)
 
@@ -164,7 +185,7 @@ tsan: tests/fuzz_ops_tsan
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c $(SRCS)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
-	    $(OTTO_CFLAGS) -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
+	    $(OTTO_CFLAGS) -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
 	    -DOTTO_LIBFUZZER -o $@ tests/fuzz_ops.c ottomalloc.c $(LIBS)
 
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
@@ -177,4 +198,13 @@ clean:
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
-.PHONY: all test clean fuzz fuzz-libfuzzer tsan
+gnu-test:
+	$(MAKE) clean
+	$(MAKE) test CC=gcc AR=ar NM=nm LDFLAGS="$(LDFLAGS) -fuse-ld=bfd"
+
+llvm-test:
+	$(MAKE) clean
+	$(MAKE) test CC=clang AR=llvm-ar NM=llvm-nm \
+	    LDFLAGS="$(LDFLAGS) -fuse-ld=lld"
+
+.PHONY: all test clean install gnu-test llvm-test fuzz fuzz-libfuzzer tsan

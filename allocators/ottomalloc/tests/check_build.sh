@@ -1,0 +1,46 @@
+#!/bin/sh
+# Checks on the library as installed:
+#  - no test hooks (otto_test_*): they read and change internals;
+#  - built with stack protection, unless the build turned it off
+#    (HARDEN_CFLAGS empty): it must call __stack_chk_fail;
+#  - linked with full RELRO (-z relro -z now): BIND_NOW in its dynamic
+#    section, unless hardening is off.
+#   check_build.sh <lib.so> <lib.a> <expect hardening: 1 or 0>
+so=$1
+a=$2
+hard=${3:-1}
+NM=${NM:-nm}
+rc=0
+
+if $NM "$a" 2>/dev/null | grep -q 'otto_test_' ||
+    $NM "$so" 2>/dev/null | grep -q 'otto_test_'; then
+	printf '%-24s FAIL\n' check_no_test_hooks
+	$NM "$a" "$so" 2>/dev/null | grep 'otto_test_' | sed 's/^/    /' | head -5
+	rc=1
+else
+	printf '%-24s ok\n' check_no_test_hooks
+fi
+
+if [ "$hard" = 1 ]; then
+	if $NM -D --undefined-only "$so" 2>/dev/null |
+	    grep -q '__stack_chk_fail'; then
+		printf '%-24s ok\n' check_stack_protector
+	else
+		printf '%-24s FAIL\n' check_stack_protector
+		echo "    $so does not call __stack_chk_fail"
+		rc=1
+	fi
+	# readelf is in binutils and LLVM (llvm-readelf); either works
+	READELF=${READELF:-readelf}
+	if ! command -v "$READELF" >/dev/null 2>&1; then
+		printf '%-24s skipped (no %s)\n' check_relro_now "$READELF"
+	elif $READELF -d "$so" 2>/dev/null | grep -q -e 'BIND_NOW' \
+	    -e 'FLAGS.*NOW'; then
+		printf '%-24s ok\n' check_relro_now
+	else
+		printf '%-24s FAIL\n' check_relro_now
+		echo "    $so was not linked with -z now"
+		rc=1
+	fi
+fi
+exit $rc
