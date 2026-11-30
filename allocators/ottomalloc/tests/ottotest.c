@@ -1216,6 +1216,53 @@ t_overflow_canary_large(void)
 	otto_free(p);
 }
 
+/*
+ * OTTO FIX (#16), from obsdmalloc (OBM 2): upstream fills every canary
+ * byte with the same random value, so an overflow that writes canary
+ * bytes it has seen (or one guessed value) everywhere passes the check.
+ * Here, copy the second canary byte over the first: undetectable
+ * upstream, caught when each byte differs.  64 tries, so a chance match
+ * cannot hide it.
+ */
+static void
+canary_copy(size_t size)
+{
+	int i;
+
+	for (i = 0; i < 64; i++) {
+		char *p = otto_malloc(size);
+
+		p[size] = p[size + 1];
+		otto_free(p);
+	}
+}
+
+static void
+t_canary_copy_small(void)
+{
+	canary_copy(20);
+}
+
+static void
+t_canary_copy_large(void)
+{
+	canary_copy(5000);
+}
+
+/* An overflow writing one value over the whole canary is caught too. */
+static void
+t_canary_uniform_overwrite(void)
+{
+	int i;
+
+	for (i = 0; i < 64; i++) {
+		char *p = otto_malloc(20);
+
+		memset(p + 20, p[20], 12);
+		otto_free(p);
+	}
+}
+
 static void
 t_freezero_short(void)
 {
@@ -1584,6 +1631,12 @@ static const struct test tests[] = {
 	    "canary corrupted" },
 	{ "overflow_canary_large", t_overflow_canary_large, OPT("C"), E_ABORT,
 	    "canary corrupted" },
+	{ "canary_copy_small",	t_canary_copy_small,	OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "canary_copy_large",	t_canary_copy_large,	OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "canary_uniform_overwrite", t_canary_uniform_overwrite, OPT("C"),
+	    E_ABORT, "canary corrupted" },
 	{ "freezero_short",	t_freezero_short,	OPT("C"), E_ABORT,
 	    "recorded size" },
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,

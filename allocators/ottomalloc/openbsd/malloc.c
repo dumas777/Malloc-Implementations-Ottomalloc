@@ -252,6 +252,7 @@ struct malloc_readonly {
 #define	DO_STATS	0
 #endif
 	u_int32_t malloc_canary;	/* Matched against ones in pool */
+	uint64_t canary_key;		/* secret for canary bytes, OTTO FIX (#16) */
 };
 
 
@@ -571,6 +572,7 @@ omalloc_init(void)
 		} while ((u_char)mopts.chunk_canaries == 0 ||
 		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
+	mopts.canary_key = (uint64_t)arc4random() << 32 | arc4random();
 }
 
 static void
@@ -1141,14 +1143,39 @@ find_bucket(u_short size)
 	return howmany(size, MALLOC_MINSIZE);
 }
 
+/*
+ * OTTO FIX (#16): upstream fills every canary byte with one per-process
+ * random value.  An overflow that writes that value -- copied from
+ * canary bytes it has seen, or a single guess -- then passes the check
+ * everywhere.  Each byte now depends on its own address and a secret
+ * key: a keyed mix (the splitmix64 finaliser) of the address, never 0
+ * or a junk value, so that zeroed or junk-filled memory is never taken
+ * for an intact canary.
+ */
+static inline u_char
+canary_byte(const void *at)
+{
+	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;
+	u_char b;
+
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	b = (u_char)(x >> 56);
+	if (b == 0 || b == SOME_JUNK || b == SOME_FREEJUNK)
+		b ^= 0xa5;
+	return b;
+}
+
 static void
 fill_canary(char *ptr, size_t sz, size_t allocated)
 {
-	size_t check_sz = allocated - sz;
+	size_t check_sz = allocated - sz, i;
+	u_char *p = (u_char *)ptr + sz;
 
 	if (check_sz > CHUNK_CHECK_LENGTH)
 		check_sz = CHUNK_CHECK_LENGTH;
-	memset(ptr + sz, mopts.chunk_canaries, check_sz);
+	for (i = 0; i < check_sz; i++)
+		p[i] = canary_byte(p + i);
 }
 
 /*
@@ -1244,7 +1271,7 @@ validate_canary(struct dir_info *d, u_char *ptr, size_t sz, size_t allocated)
 	q = p + check_sz;
 
 	while (p < q) {
-		if (*p != (u_char)mopts.chunk_canaries) {
+		if (*p != canary_byte(p)) {	/* OTTO FIX (#16) */
 			wrterror(d, "canary corrupted %p[%tu]@%zu/%zu%s",
 			    ptr, p - ptr, sz, allocated,
 			    *p == SOME_FREEJUNK ? " (double free?)" : "");

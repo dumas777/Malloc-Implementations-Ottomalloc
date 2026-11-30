@@ -57,11 +57,34 @@ tests/ottotest.c.
     lock.  pool_mutex() now requires it to be in range and the pool's
     own, by the read-only pool table.
 
+#16 With canaries (C), every canary byte held the same per-process
+    random value, so an overflow that writes that value (copied from
+    canary bytes it has seen, or one guess in 256) passed the check
+    everywhere.  Each canary byte is now a keyed mix of its own address,
+    with the key in the read-only options; it still avoids 0 and the
+    junk values.
+
 (#3, #4, #8 and #11 are in ottomalloc.c / compat/, not in malloc.c.)
 
 --- a/malloc.c
 +++ b/malloc.c
-@@ -809,6 +809,13 @@
+@@ -252,6 +252,7 @@
+ #define	DO_STATS	0
+ #endif
+ 	u_int32_t malloc_canary;	/* Matched against ones in pool */
++	uint64_t canary_key;		/* secret for canary bytes, OTTO FIX (#16) */
+ };
+ 
+ 
+@@ -571,6 +572,7 @@
+ 		} while ((u_char)mopts.chunk_canaries == 0 ||
+ 		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
+ 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
++	mopts.canary_key = (uint64_t)arc4random() << 32 | arc4random();
+ }
+ 
+ static void
+@@ -809,6 +811,13 @@
  		u_short base = getrbyte(d);
  		u_short j;
  
@@ -75,7 +98,7 @@ tests/ottotest.c.
  		/* don't look through all slots */
  		for (j = 0; j < d->bigcache_size / 4; j++) {
  			i = (base + j) & (d->bigcache_size - 1);
-@@ -839,7 +846,8 @@
+@@ -839,7 +848,8 @@
  			explicit_bzero(p, clear);
  		if (mopts.malloc_freeunmap) {
  			if (mprotect(p, sz, PROT_NONE))
@@ -85,7 +108,58 @@ tests/ottotest.c.
  		} else
  			junk_free(d->malloc_junk, p, sz);
  		d->bigcache[i].page = p;
-@@ -1384,6 +1392,23 @@
+@@ -1133,14 +1143,39 @@
+ 	return howmany(size, MALLOC_MINSIZE);
+ }
+ 
++/*
++ * OTTO FIX (#16): upstream fills every canary byte with one per-process
++ * random value.  An overflow that writes that value -- copied from
++ * canary bytes it has seen, or a single guess -- then passes the check
++ * everywhere.  Each byte now depends on its own address and a secret
++ * key: a keyed mix (the splitmix64 finaliser) of the address, never 0
++ * or a junk value, so that zeroed or junk-filled memory is never taken
++ * for an intact canary.
++ */
++static inline u_char
++canary_byte(const void *at)
++{
++	uint64_t x = (uint64_t)(uintptr_t)at ^ mopts.canary_key;
++	u_char b;
++
++	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++	b = (u_char)(x >> 56);
++	if (b == 0 || b == SOME_JUNK || b == SOME_FREEJUNK)
++		b ^= 0xa5;
++	return b;
++}
++
+ static void
+ fill_canary(char *ptr, size_t sz, size_t allocated)
+ {
+-	size_t check_sz = allocated - sz;
++	size_t check_sz = allocated - sz, i;
++	u_char *p = (u_char *)ptr + sz;
+ 
+ 	if (check_sz > CHUNK_CHECK_LENGTH)
+ 		check_sz = CHUNK_CHECK_LENGTH;
+-	memset(ptr + sz, mopts.chunk_canaries, check_sz);
++	for (i = 0; i < check_sz; i++)
++		p[i] = canary_byte(p + i);
+ }
+ 
+ /*
+@@ -1236,7 +1271,7 @@
+ 	q = p + check_sz;
+ 
+ 	while (p < q) {
+-		if (*p != (u_char)mopts.chunk_canaries) {
++		if (*p != canary_byte(p)) {	/* OTTO FIX (#16) */
+ 			wrterror(d, "canary corrupted %p[%tu]@%zu/%zu%s",
+ 			    ptr, p - ptr, sz, allocated,
+ 			    *p == SOME_FREEJUNK ? " (double free?)" : "");
+@@ -1384,6 +1419,23 @@
  }
  
  /*
@@ -109,7 +183,7 @@ tests/ottotest.c.
   * Common function for handling recursion.  Only
   * print the error message once, to avoid making the problem
   * potentially worse.
-@@ -1398,7 +1423,7 @@
+@@ -1398,7 +1450,7 @@
  		wrterror(d, "recursive call");
  	}
  	d->active--;
@@ -118,7 +192,7 @@ tests/ottotest.c.
  	errno = EDEADLK;
  }
  
-@@ -1505,7 +1530,7 @@
+@@ -1505,7 +1557,7 @@
  		_malloc_init(0);	\
  		d = (p);		\
  	}				\
@@ -127,7 +201,7 @@ tests/ottotest.c.
  	d->func = fn;			\
  	if (d->active++) {		\
  		malloc_recurse(d);	\
-@@ -1514,7 +1539,7 @@
+@@ -1514,7 +1566,7 @@
  
  #define EPILOGUE()				\
  	d->active--;				\
@@ -136,7 +210,7 @@ tests/ottotest.c.
  	if (r == NULL && mopts.malloc_xmalloc)	\
  		wrterror(d, "out of memory");	\
  	if (r != NULL)				\
-@@ -1556,6 +1581,12 @@
+@@ -1556,6 +1608,12 @@
  {
  	struct dir_info *pool = argpool;
  	struct region_info *r = find(pool, p);
@@ -149,7 +223,7 @@ tests/ottotest.c.
  
  	if (r == NULL) {
  		u_int i, nmutexes;
-@@ -1566,24 +1597,42 @@
+@@ -1566,24 +1624,42 @@
  			u_int j = (argpool->mutex + i) & (nmutexes - 1);
  
  			pool->active--;
@@ -197,7 +271,7 @@ tests/ottotest.c.
  static void
  ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
  {
-@@ -1667,6 +1716,8 @@
+@@ -1667,6 +1743,8 @@
  			wrterror(pool, "internal struct corrupt");
  		find_chunknum(pool, info, p, mopts.chunk_canaries);
  
@@ -206,7 +280,7 @@ tests/ottotest.c.
  		if (mopts.malloc_freecheck) {
  			for (i = 0; i <= MALLOC_DELAYED_CHUNK_MASK; i++) {
  				tmp = pool->delayed_chunks[i];
-@@ -1729,7 +1780,7 @@
+@@ -1729,7 +1807,7 @@
  	d = getpool();
  	if (d == NULL)
  		wrterror(d, "free() called before allocation");
@@ -215,7 +289,7 @@ tests/ottotest.c.
  	d->func = "free";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -1737,7 +1788,7 @@
+@@ -1737,7 +1815,7 @@
  	}
  	ofree(&d, ptr, 0, 0, 0);
  	d->active--;
@@ -224,7 +298,7 @@ tests/ottotest.c.
  	errno = saved_errno;
  }
  DEF_STRONG(free);
-@@ -1767,7 +1818,7 @@
+@@ -1767,7 +1845,7 @@
  	d = getpool();
  	if (d == NULL)
  		wrterror(d, "freezero() called before allocation");
@@ -233,7 +307,7 @@ tests/ottotest.c.
  	d->func = "freezero";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -1775,7 +1826,7 @@
+@@ -1775,7 +1853,7 @@
  	}
  	ofree(&d, ptr, 1, 1, sz);
  	d->active--;
@@ -242,7 +316,7 @@ tests/ottotest.c.
  	errno = saved_errno;
  }
  DEF_WEAK(freezero);
-@@ -1804,10 +1855,18 @@
+@@ -1804,10 +1882,18 @@
  
  	REALSIZE(oldsz, r);
  	if (oldsz <= MALLOC_MAXCHUNK) {
@@ -261,7 +335,7 @@ tests/ottotest.c.
  	}
  
  	goldsz = oldsz;
-@@ -1845,6 +1904,14 @@
+@@ -1845,6 +1931,14 @@
  				STATS_INC(pool->cheap_realloc_tries);
  				q = MMAPA(hint, needed, MAP_FIXED |
  				    __MAP_NOREPLACE | pool->mmap_flag);
@@ -276,7 +350,7 @@ tests/ottotest.c.
  				if (q == hint) {
  					STATS_ADD(pool->malloc_used, needed);
  					if (pool->malloc_junk == 2)
-@@ -1983,7 +2050,7 @@
+@@ -1983,7 +2077,7 @@
  	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    nmemb > 0 && SIZE_MAX / nmemb < size) {
  		d->active--;
@@ -285,7 +359,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2009,7 +2076,7 @@
+@@ -2009,7 +2103,7 @@
  	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    nmemb > 0 && SIZE_MAX / nmemb < size) {
  		d->active--;
@@ -294,7 +368,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2036,9 +2103,11 @@
+@@ -2036,9 +2130,11 @@
  	if (p == NULL)
  		return omalloc(*argpool, newsize, 1);
  
@@ -309,7 +383,7 @@ tests/ottotest.c.
  	r = findpool(p, *argpool, &pool, &saved_function);
  
  	REALSIZE(sz, r);
-@@ -2060,12 +2129,34 @@
+@@ -2060,12 +2156,34 @@
  		if (sz - mopts.malloc_guard < oldsize)
  			wrterror(pool, "recorded size %zu < %zu",
  			    sz - mopts.malloc_guard, oldsize);
@@ -345,7 +419,7 @@ tests/ottotest.c.
  	newptr = omalloc(pool, newsize, 0);
  	if (newptr == NULL)
  		goto done;
-@@ -2076,7 +2167,14 @@
+@@ -2076,7 +2194,14 @@
  	} else
  		memcpy(newptr, p, newsize);
  
@@ -361,7 +435,7 @@ tests/ottotest.c.
  
  done:
  	if (*argpool != pool) {
-@@ -2156,7 +2254,7 @@
+@@ -2156,7 +2281,7 @@
  	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
  		d->active--;
@@ -370,7 +444,7 @@ tests/ottotest.c.
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2168,7 +2266,7 @@
+@@ -2168,7 +2293,7 @@
  		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
  			d->active--;
@@ -379,7 +453,7 @@ tests/ottotest.c.
  			errno = EINVAL;
  			return NULL;
  		}
-@@ -2220,6 +2318,7 @@
+@@ -2220,6 +2345,7 @@
  {
  	size_t psz;
  	void *p, *caller = NULL;
@@ -387,7 +461,7 @@ tests/ottotest.c.
  
  	/* If between half a page and a page, avoid MALLOC_MOVE. */
  	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
-@@ -2239,7 +2338,28 @@
+@@ -2239,7 +2365,28 @@
  				pof2 <<= 1;
  		} else
  			pof2 = sz;
@@ -417,7 +491,7 @@ tests/ottotest.c.
  	}
  
  	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
-@@ -2305,7 +2425,7 @@
+@@ -2305,7 +2452,7 @@
  		_malloc_init(0);
  		d = getpool();
  	}
@@ -426,7 +500,7 @@ tests/ottotest.c.
  	d->func = "posix_memalign";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -2314,7 +2434,7 @@
+@@ -2314,7 +2461,7 @@
  	SET_CALLER(d, caller(d));
  	r = omemalign(d, alignment, size, 0);
  	d->active--;
@@ -435,7 +509,7 @@ tests/ottotest.c.
  	if (r == NULL) {
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
-@@ -2343,11 +2463,11 @@
+@@ -2343,11 +2490,11 @@
  		errno = EINVAL;
  		return NULL;
  	}
