@@ -916,6 +916,28 @@ t_recallocarray_same_freed_large(void)
 	(void)otto_recallocarray(p, 100000, 100000, 1);
 }
 
+/*
+ * OTTO FIX (#13), from obsdmalloc (OBM 8): realloc() of a pointer into
+ * the middle of a large block was accepted (free() rejects it): the data
+ * slid, bytes past the block were read, and the interior pointer could
+ * come back as live.  Upstream behaviour.
+ */
+static void
+t_realloc_large_interior_shrink(void)
+{
+	char *p = otto_malloc(100000);
+
+	(void)otto_realloc(p + 16, 90000);
+}
+
+static void
+t_realloc_large_interior_moved(void)
+{
+	char *p = otto_malloc(3000);		/* moved to the page's end */
+
+	(void)otto_realloc(p + 16, 3500);
+}
+
 /* a block moved to its page's end, passed by its page's start */
 static void
 t_recallocarray_same_page_start(void)
@@ -1400,6 +1422,10 @@ static const struct test tests[] = {
 	    E_ABORT, "bogus pointer" },
 	{ "recallocarray_same_page_start", t_recallocarray_same_page_start,
 	    NULL, E_ABORT, "bogus pointer" },
+	{ "realloc_large_interior_shrink", t_realloc_large_interior_shrink,
+	    NULL, E_ABORT, "bogus" },
+	{ "realloc_large_interior_moved", t_realloc_large_interior_moved, NULL,
+	    E_ABORT, "bogus" },
 #if defined(__linux__)
 	{ "conceal_nodump",	t_conceal_nodump,	NULL,	E_OK, NULL },
 #endif

@@ -1843,6 +1843,13 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 			info = (struct chunk_info *)r->size;
 			chunknum = find_chunknum(pool, info, p, 0);
 		}
+	} else if (!MALLOC_MOVE_COND(oldsz) ? r->p != p :
+	    p != MALLOC_MOVE(r->p, oldsz)) {
+		/*
+		 * OTTO FIX (#13): a pointer into the middle of a large block,
+		 * which free() rejects, was taken for the block itself.
+		 */
+		wrterror(pool, "bogus pointer %p", p);
 	}
 
 	goldsz = oldsz;
