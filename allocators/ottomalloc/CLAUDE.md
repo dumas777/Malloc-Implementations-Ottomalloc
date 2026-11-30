@@ -30,7 +30,7 @@
   - Sources, in order: the first line of `/etc/ottomalloc.conf` (instead of `sysctl vm.malloc_conf`); `OTTO_MALLOC_OPTIONS`, through a wrapped getenv, ignored when issetugid; then `otto_malloc_options`.
   - The config file is read only if it is a regular file, and it is opened non-blocking (#4).
 - **No `MALLOC_STATS`** (`MALLOC_SMALL`): it needs OpenBSD's `RBT_*`, `utrace` and `ktrace`.
-- **`otto_malloc_usable_size`** is not in upstream. It validates the pointer the way `free` does, also rejects pointers still in the delayed-free list, and returns the requested size when canaries (`C`) are on.
+- **`otto_malloc_usable_size`** is not in upstream. It validates the pointer the way `free` does, also rejects pointers still in the delayed-free list, and returns the requested size when canaries (`C`) are on. For large blocks it must return exactly what `realloc` keeps when it moves one (`sz - guard`), never the page's slack (#11).
 - **`aligned_alloc`** follows C17/C23 and accepts any size (#9).
 
 ## Testing

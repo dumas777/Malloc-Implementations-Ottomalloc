@@ -716,17 +716,19 @@ otto_malloc_usable_size(void *p)
 	} else {
 		if (sz < mopts.malloc_guard)
 			wrterror(pool, "guard size");
+		/*
+		 * OTTO FIX (#11): report exactly what realloc keeps when it
+		 * moves the block (oldsz), never the page's slack.  SQLite
+		 * fills every usable byte and lost its tail.
+		 */
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
-			    PAGEROUND(sz) - mopts.malloc_guard;
 		} else {
 			if (p != MALLOC_MOVE(r->p, sz))
 				wrterror(pool, "bogus moved pointer %p", p);
-			ret = mopts.chunk_canaries ? sz - mopts.malloc_guard :
-			    (size_t)((char *)r->p + MALLOC_PAGESIZE - (char *)p);
 		}
+		ret = sz - mopts.malloc_guard;
 	}
 	if (d != pool) {
 		pool->func = saved_function;

@@ -32,6 +32,7 @@
 | 8 | port | Low | Re-entering malloc on the same thread (from a signal handler) deadlocked silently, because the lock is taken before upstream's recursion check. It now aborts with "recursive call". | integration test | Fixed |
 | 9 | upstream | Low (compat) | `aligned_alloc` refused sizes that are not a multiple of the alignment. That is C11; C17 and C23 and glibc accept any size. | integration test | Fixed |
 | 10 | upstream | Info | `findpool()` reads the caller's pool's `func` field after dropping that pool's lock: a data race. Only the function name in error messages is affected. | TSan on the threaded fuzzer | Fixed |
+| 11 | port | **Medium** | `otto_malloc_usable_size` reported more than `realloc` keeps. For large blocks it returned the page-rounded size; for blocks placed at a page's end, the room up to the page's end. But `realloc` copies only the recorded size when it moves a block, so a program that used every usable byte lost the tail. SQLite sizes its arrays this way. In obsdmalloc, which has the same code, it lost its final `OP_Halt` and Firefox crashed. It now reports exactly what `realloc` keeps. | Firefox crash in obsdmalloc; tests `usable_realloc*` | Fixed |
 
 ### Severity notes
 - **#2** is a classic exploitation primitive. A double free that goes unnoticed lets two parts of a program share one chunk. Upstream accepted the gap by default and left the full check to the `F` option. The fix is the same 16-pointer comparison `F` already does, without `F`'s more expensive junk validation.
