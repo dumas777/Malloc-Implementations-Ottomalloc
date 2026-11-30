@@ -357,7 +357,15 @@ otto_read_conf(char *buf, size_t *lenp)
 	    O_NOCTTY);
 	if (fd < 0)
 		return -1;
-	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+	/*
+	 * OTTO FIX (#20): ... and only one owned by root or by this
+	 * program's effective user, not writable by group or others:
+	 * otherwise any local user
+	 * could weaken every program, setuid ones included.
+	 */
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
+	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
 		close(fd);
 		return -1;
 	}
