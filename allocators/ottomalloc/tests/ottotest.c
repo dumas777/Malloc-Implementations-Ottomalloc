@@ -669,6 +669,112 @@ t_memalign_canary_overflow(void)
 	otto_free(p);
 }
 
+/*
+ * OTTO FIX (#18), from obsdmalloc (OBM 7): aligned blocks between half a
+ * page and a page (and any smaller request with an alignment of a page
+ * or more) are laid out as a whole page from its start.  Upstream
+ * recorded only the page, so with canaries the slack after the request
+ * went unchecked.
+ */
+static void
+aligned_overflow(size_t al, size_t sz)
+{
+	char *p = NULL;
+
+	CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+	CHECK(((uintptr_t)p & (al - 1)) == 0);
+	p[sz] ^= 0xff;		/* one byte past the request */
+	otto_free(p);
+}
+
+static void t_aligned_canary_64_3000(void) { aligned_overflow(64, 3000); }
+static void t_aligned_canary_4096_100(void) { aligned_overflow(4096, 100); }
+static void t_aligned_canary_4096_2100(void) { aligned_overflow(4096, 2100); }
+static void t_aligned_canary_8192_100(void) { aligned_overflow(8192, 100); }
+
+/* ... and their true size is used everywhere, with canaries on or off. */
+static void
+t_aligned_canary_sizes(void)
+{
+	static const size_t cases[][2] = {	/* alignment, size */
+		{ 64, 3000 }, { 4096, 100 }, { 4096, 2100 }, { 8192, 100 },
+		{ 4096, 0 }, { 65536, 4000 },
+	};
+	const char *o = getenv("OTTO_MALLOC_OPTIONS");
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		size_t al = cases[i][0], sz = cases[i][1];
+		unsigned char *p = NULL, *q;
+
+		CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+		if (o != NULL && strchr(o, 'C') != NULL)
+			CHECK(otto_malloc_usable_size(p) == sz);   /* exact */
+		else
+			CHECK(otto_malloc_usable_size(p) >= sz);
+		memset(p, 0x33, otto_malloc_usable_size(p));	/* all usable */
+		fill(p, sz, 6);
+		q = otto_realloc(p, sz + 5000);		/* grows */
+		CHECK(q != NULL && check_fill(q, sz, 6));
+		otto_free(q);
+
+		CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+		fill(p, sz, 6);
+		q = otto_realloc(p, sz / 2 + 1);	/* shrinks */
+		CHECK(q != NULL && check_fill(q, sz / 2 + 1 < sz ?
+		    sz / 2 + 1 : sz, 6));
+		otto_free(q);
+
+		CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+		fill(p, sz, 6);
+		q = otto_recallocarray(p, sz, sz + 10, 1);
+		CHECK(q != NULL && check_fill(q, sz, 6));
+		otto_free(q);
+
+		CHECK(otto_posix_memalign((void **)&p, al, sz) == 0);
+		otto_freezero(p, sz);
+		p = otto_aligned_alloc(al, sz);
+		CHECK(p != NULL);
+		otto_free(p);
+	}
+}
+
+/* recallocarray() with a larger old size than was asked for, too */
+static void
+t_aligned_canary_recalloc_big(void)
+{
+	char *p = NULL;
+
+	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
+	(void)otto_recallocarray(p, 3001, 4000, 1);
+}
+
+/* realloc() moving the block copies the request, not its canary */
+static void
+t_aligned_canary_realloc_no_leak(void)
+{
+	unsigned char *p = NULL, *q;
+	size_t i;
+
+	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
+	memset(p, 0, 3000);
+	q = otto_realloc(p, 20000);		/* a new block */
+	CHECK(q != NULL);
+	for (i = 3000; i < 3032; i++)
+		CHECK(q[i] == 0 || q[i] == 0xdb || q[i] == 0xdf);
+	otto_free(q);
+}
+
+/* freezero() with more than was asked for is caught by the true size */
+static void
+t_aligned_canary_freezero_big(void)
+{
+	char *p = NULL;
+
+	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
+	otto_freezero(p, 3001);
+}
+
 /* The misuse checks that remain: an old size larger than the block ... */
 static void
 t_recallocarray_oldsize_too_big(void)
@@ -1635,6 +1741,24 @@ static const struct test tests[] = {
 	    E_OK, NULL },
 	{ "memalign_canary_overflow", t_memalign_canary_overflow, OPT("C"),
 	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_64_3000", t_aligned_canary_64_3000, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_4096_100", t_aligned_canary_4096_100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_4096_2100", t_aligned_canary_4096_2100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_8192_100", t_aligned_canary_8192_100, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "aligned_canary_sizes", t_aligned_canary_sizes, OPT("C"), E_OK, NULL },
+	{ "aligned_canary_sizes_G", t_aligned_canary_sizes, OPT("CG"), E_OK,
+	    NULL },
+	{ "aligned_sizes_nocanary", t_aligned_canary_sizes, NULL, E_OK, NULL },
+	{ "aligned_canary_freezero_big", t_aligned_canary_freezero_big,
+	    OPT("C"), E_ABORT, "recorded size" },
+	{ "aligned_canary_recalloc_big", t_aligned_canary_recalloc_big,
+	    OPT("C"), E_ABORT, "recorded size" },
+	{ "aligned_canary_realloc_no_leak", t_aligned_canary_realloc_no_leak,
+	    OPT("CJ"), E_OK, NULL },
 	{ "recallocarray_too_big", t_recallocarray_oldsize_too_big, NULL,
 	    E_ABORT, "recorded size" },
 	{ "recallocarray_too_small", t_recallocarray_oldsize_too_small, NULL,

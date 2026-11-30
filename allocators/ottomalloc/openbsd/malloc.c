@@ -63,7 +63,12 @@
 #ifdef MALLOC_STATS
 #define MALLOC_INITIAL_REGIONS	512
 #else
-#define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / sizeof(struct region_info))
+/*
+ * OTTO FIX (#18): a power of two (the region table is a hash table that
+ * needs one): with the req field a region_info is 24 bytes, so a page /
+ * sizeof would not be.  Entries are at most 32 bytes (checked below).
+ */
+#define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / 32)
 #endif
 #define MALLOC_DEFAULT_CACHE	64
 #define MALLOC_CHUNK_LISTS	4
@@ -113,7 +118,19 @@ struct region_info {
 #ifdef MALLOC_STATS
 	void **f;		/* where allocated from */
 #endif
+	/*
+	 * OTTO FIX (#18): an aligned block laid out as a whole page but
+	 * asked for less records its requested size here, plus 1, with
+	 * canaries on: the canary goes right after it.  0 otherwise.
+	 */
+	size_t req;
 };
+
+_Static_assert(sizeof(struct region_info) <= 32,
+    "MALLOC_INITIAL_REGIONS assumes region_info is at most 32 bytes");
+
+/* The size a large block was asked for (without the guard). */
+#define REQSIZE(r, sz)	((r)->req ? (r)->req - 1 : (sz) - mopts.malloc_guard)
 
 LIST_HEAD(chunk_head, chunk_info);
 
@@ -673,6 +690,7 @@ insert(struct dir_info *d, void *p, size_t sz, void *f)
 	}
 	d->r[index].p = p;
 	d->r[index].size = sz;
+	d->r[index].req = 0;
 	STATS_SETF(&d->r[index], f);
 	d->regions_free--;
 	return 0;
@@ -718,6 +736,7 @@ delete(struct dir_info *d, struct region_info *ri)
 	for (;;) {
 		d->r[i].p = NULL;
 		d->r[i].size = 0;
+		d->r[i].req = 0;
 		j = i;
 		for (;;) {
 			i = (i - 1) & mask;
@@ -1697,18 +1716,17 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 					wrterror(pool, "chunk size %zu < %zu",
 					    sz, argsz);
 			}
-		} else if (sz - mopts.malloc_guard < argsz) {
+		} else if (REQSIZE(r, sz) < argsz) {	/* OTTO FIX (#18) */
 			wrterror(pool, "recorded size %zu < %zu",
-			    sz - mopts.malloc_guard, argsz);
+			    REQSIZE(r, sz), argsz);
 		}
 	}
 	if (sz > MALLOC_MAXCHUNK) {
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			if (mopts.chunk_canaries)
-				validate_canary(pool, p,
-				    sz - mopts.malloc_guard,
+			if (mopts.chunk_canaries)	/* OTTO FIX (#18) */
+				validate_canary(pool, p, REQSIZE(r, sz),
 				    PAGEROUND(sz - mopts.malloc_guard));
 		} else {
 			/* shifted towards the end */
@@ -1925,7 +1943,9 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 	 * OTTO FIX (#17): how much of the block is data: with canaries,
 	 * what was asked for, not the slot, which ends in canary bytes.
 	 */
-	if (oldsz <= MALLOC_MAXCHUNK && mopts.chunk_canaries && oldsz > 0)
+	if (oldsz > MALLOC_MAXCHUNK)		/* OTTO FIX (#18) */
+		datasz = r->req ? r->req - 1 : oldsz;
+	else if (mopts.chunk_canaries && oldsz > 0)
 		datasz = info->bits[info->offset + chunknum];
 	else
 		datasz = oldsz;
@@ -1971,6 +1991,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					if (pool->malloc_junk == 2)
 						memset(q, SOME_JUNK, needed);
 					r->size = gnewsz;
+					r->req = 0;
 					if (r->p != p) {
 						/* old pointer is moved */
 						memmove(r->p, p, datasz);
@@ -2000,6 +2021,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				    rnewsz);
 			STATS_SUB(pool->malloc_used, roldsz - rnewsz);
 			r->size = gnewsz;
+			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz)) {
 				void *pp = MALLOC_MOVE(r->p, gnewsz);
 				memmove(pp, p, newsz);
@@ -2017,6 +2039,7 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				hide_canary(p, datasz, roldsz -
 				    mopts.malloc_guard);
 			r->size = gnewsz;
+			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz))
 				pp = MALLOC_MOVE(r->p, gnewsz);
 			if (p != pp) {
@@ -2187,9 +2210,9 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 				    sz, oldsize);
 		}
 	} else {
-		if (sz - mopts.malloc_guard < oldsize)
+		if (REQSIZE(r, sz) < oldsize)		/* OTTO FIX (#18) */
 			wrterror(pool, "recorded size %zu < %zu",
-			    sz - mopts.malloc_guard, oldsize);
+			    REQSIZE(r, sz), oldsize);
 		/*
 		 * OTTO FIX (#1): posix_memalign() and aligned_alloc() record
 		 * a whole page for any smaller request, so for a one-page
@@ -2408,6 +2431,15 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		 * into the padding go unnoticed.
 		 */
 		if (p != NULL && mopts.chunk_canaries &&
+		    pof2 > MALLOC_MAXCHUNK && reqsz < pof2) {
+			/* OTTO FIX (#18): a page from its start; canary too */
+			struct region_info *r = find(pool, p);
+
+			if (r == NULL)
+				wrterror(pool, "bogus pointer %p", p);
+			r->req = reqsz + 1;
+			fill_canary(p, reqsz, PAGEROUND(pof2));
+		} else if (p != NULL && mopts.chunk_canaries &&
 		    pof2 <= MALLOC_MAXCHUNK && reqsz < pof2) {
 			struct region_info *r = find(pool, p);
 			struct chunk_info *info;
@@ -2463,9 +2495,18 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 		else
 			memset(p, SOME_JUNK, psz - mopts.malloc_guard);
 	}
-	if (mopts.chunk_canaries)
-		fill_canary(p, sz - mopts.malloc_guard,
-		    psz - mopts.malloc_guard);
+	if (mopts.chunk_canaries) {
+		if (reqsz < sz - mopts.malloc_guard) {	/* OTTO FIX (#18) */
+			struct region_info *r = find(pool, p);
+
+			if (r == NULL)
+				wrterror(pool, "bogus pointer %p", p);
+			r->req = reqsz + 1;
+			fill_canary(p, reqsz, psz - mopts.malloc_guard);
+		} else
+			fill_canary(p, sz - mopts.malloc_guard,
+			    psz - mopts.malloc_guard);
+	}
 
 	return p;
 }

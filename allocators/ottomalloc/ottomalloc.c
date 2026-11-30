@@ -747,7 +747,7 @@ otto_malloc_usable_size(void *p)
 			if (p != MALLOC_MOVE(r->p, sz))
 				wrterror(pool, "bogus moved pointer %p", p);
 		}
-		ret = sz - mopts.malloc_guard;
+		ret = REQSIZE(r, sz);	/* #11; the request with #18 */
 	}
 	if (d != pool) {
 		pool->func = saved_function;
