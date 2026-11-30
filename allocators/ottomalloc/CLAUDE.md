@@ -7,7 +7,7 @@
   - `openbsd/patches/ottomalloc-fixes.patch` holds all the malloc.c fixes as one patch against it. Regenerate the patch after every malloc.c change, and check that applying it to the pristine file reproduces the source.
 - Porting code stays out of malloc.c. `ottomalloc.c` includes system headers, sets up shims and `#define` renames (`malloc` becomes `otto_malloc`, and so on), then `#include`s `openbsd/malloc.c`, then adds the glue. `compat/` shadows OpenBSD-only headers (`thread_private.h`, `tib.h`, `sys/sysctl.h`).
 - To update upstream: take the new malloc.c, apply the patch (drop any fixes upstream has adopted), then run `make test`.
-- The fork (github.com/dumas777/Malloc-Implementations-OpenBSD-) contains only this allocator. The 2010 port with 13 security fixes is tagged `ottomalloc-2010-fixed`; `SECURITY_REVIEW-2010.md` describes it.
+- The fork (github.com/dumas777/Malloc-Implementations-OpenBSD-) contains only this allocator. The 2010 port with 13 security fixes is tagged `ottomalloc-2010-fixed`; its review is `allocators/ottomalloc/SECURITY_REVIEW.md` at that tag (`git show ottomalloc-2010-fixed:allocators/ottomalloc/SECURITY_REVIEW.md`).
 
 ## Requirements (from the owner)
 - Must build and work on **x86_64 and aarch64**. Other OpenBSD architectures are a stretch goal. FreeBSD 15.1 amd64 is the main target, and Linux (glibc 2.36 or later) must keep working. Cygwin is nice to have. Native Windows is out of scope.

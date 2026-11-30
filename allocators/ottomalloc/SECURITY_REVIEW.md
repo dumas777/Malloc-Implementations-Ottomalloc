@@ -3,7 +3,7 @@
 **Scope:** the current port. That is OpenBSD `lib/libc/stdlib/malloc.c` rev 1.303 (`openbsd/malloc.c`) plus everything ottomalloc adds: `ottomalloc.c`, `compat/`, the build and the API in `ottomalloc.h`.
 **Date:** 2026-11-28
 **Tested on:** Linux x86_64 (glibc 2.41, gcc 14, clang 19). FreeBSD and aarch64 have been reviewed for portability but not run.
-**Earlier review:** the 2010-based port is covered in `SECURITY_REVIEW-2010.md`.
+**Earlier review:** the 2010-based port is covered in this file's version at the `ottomalloc-2010-fixed` tag (`git show ottomalloc-2010-fixed:allocators/ottomalloc/SECURITY_REVIEW.md`).
 
 ## Method
 
