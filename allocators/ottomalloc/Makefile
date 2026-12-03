@@ -58,6 +58,12 @@ install: all
 # --- tests ---------------------------------------------------------------
 
 TEST_CONF =	tests/ottotest.conf
+# The unit tests read no options file: they expect the defaults, and a
+# machine's /etc/ottomalloc.conf (CFGSU, say) made three of them fail.  A
+# path that cannot exist (/dev/null is not a directory).  -U first, so a
+# -D in CPPFLAGS cannot win.
+TEST_NOCONF =	-UOTTO_MALLOC_CONF \
+		-DOTTO_MALLOC_CONF='"/dev/null/ottomalloc.conf"'
 
 tests/ottomalloc_conf.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) \
@@ -71,7 +77,7 @@ tests/ottomalloc_wrongpage.o: $(SRCS)
 # The test programs link objects built with the test hooks
 # (-DOTTO_TEST_HOOKS); the library itself never has them.
 tests/ottomalloc_hooks.o: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -DOTTO_TEST_HOOKS \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_TEST_HOOKS \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
 tests/ottotest: tests/ottotest.c tests/ottomalloc_hooks.o
@@ -92,7 +98,7 @@ tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
 # The library again, with every uninitialised local filled with a garbage
 # pattern, so reads of uninitialised variables misbehave reliably.
 tests/ottomalloc_pattern.o: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -ftrivial-auto-var-init=pattern \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -ftrivial-auto-var-init=pattern \
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
@@ -103,7 +109,7 @@ tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
 # As if the kernel could not refuse to replace a mapping (NetBSD, Cygwin):
 # growing a block in place has only an address hint.
 tests/ottomalloc_hintonly.o: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) -DOTTO_NO_NOREPLACE \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_NO_NOREPLACE \
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
