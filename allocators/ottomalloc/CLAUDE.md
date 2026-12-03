@@ -46,6 +46,8 @@
 - `make gnu-test` and `make llvm-test` clean and run `make test` with the GNU and LLVM toolchains. Both must pass. `AR` and `NM` can be overridden.
 - The test programs link objects built with `-DOTTO_TEST_HOOKS` (`tests/ottomalloc_hooks.o` and the pattern and hint-only objects): `otto_test_*` hooks that corrupt internals for the tests. The library never has them.
 - Every test object reads no options file (`TEST_NOCONF`: `/dev/null/ottomalloc.conf`, which cannot exist): a system file such as `CFGSU` made three unit tests fail.
+- Tests that need a mapping at an exact address use `map_at()` (`MAP_FIXED | MAP_EXCL`, or `MAP_FIXED_NOREPLACE`), never plain hints: FreeBSD's ASLR ignores hints (`realloc_no_clobber` and `realloc_no_canary_leak_grow` failed there until 2026-12-03, and option M broke `realloc_in_place`).
+- The replays run under ASan+UBSan (`tests/fuzz_ops`); where that build cannot run at all (FreeBSD's gcc ASan refuses a system with ASLR on), `tests/replay.sh` says so and uses `tests/fuzz_ops_plain`.
 - `conf_test` sets each options file's mode itself (0644 by default): with a group-writable umask the file would be ignored (#20).
 - There is no mutation driver here (obsdmalloc has `tests/mutate.py`). Mutation-check by hand: undo each part of a fix, confirm a test fails, restore.
 - After any malloc.c change, regenerate `openbsd/patches/ottomalloc-fixes.patch`: keep its header (add an entry for the fix), diff the pristine import (`git show 52e1dda:./openbsd/malloc.c`) against `openbsd/malloc.c` with `--label a/malloc.c --label b/malloc.c`, and check that applying the patch to the pristine file reproduces the source.
@@ -56,7 +58,7 @@
 - Security findings and their status are in `SECURITY_REVIEW.md`.
 
 ## Open items
-- Not yet run on FreeBSD, on aarch64, or on 16K/64K-page kernels. clang and llvm are installed on the LMDE VM; it has no aarch64 cross toolchain or qemu-user.
+- `make gnu-test` and `make llvm-test` passed in a FreeBSD 15.1 amd64 VM on 2026-12-03. Not yet run on aarch64, on musl (needs an arc4random in libc), or on 16K/64K-page kernels. clang and llvm are installed on the LMDE VM; it has no aarch64 cross toolchain or qemu-user.
 - `tests/suid.c` is manual and needs root.
 - A raw `clone(2)` child runs no fork handler, so it still repeats the parent's random choices (#19).
 - Each dlopen/dlclose cycle still leaks the pool descriptors (about 56 KB, 3 mappings: with option M each block lies alone); see Unload/exit above. `dlclose_test` allows 3 per cycle plus a fixed slack.

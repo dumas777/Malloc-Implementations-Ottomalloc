@@ -131,7 +131,7 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/dlclose_test
 
-test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops
+test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops tests/fuzz_ops_plain
 	@rc=0; \
 	./tests/ottotest || rc=1; \
 	echo "--- again, uninitialised locals filled with a pattern"; \
@@ -147,7 +147,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
-	sh tests/replay.sh tests/fuzz_ops || rc=1; \
+	sh tests/replay.sh tests/fuzz_ops tests/fuzz_ops_plain || rc=1; \
 	exit $$rc
 
 # --- fuzzing -------------------------------------------------------------
@@ -171,6 +171,11 @@ tests/ottomalloc_san.o: $(SRCS)
 tests/fuzz_ops: tests/fuzz_ops.c tests/ottomalloc_san.o
 	$(CC) -O1 -g $(SAN) -Wall -o $@ tests/fuzz_ops.c \
 	    tests/ottomalloc_san.o $(LIBS)
+
+# Without sanitizers, for the replays where the sanitizer runtime cannot
+# run at all (FreeBSD's gcc ASan refuses a system with ASLR on).
+tests/fuzz_ops_plain: tests/fuzz_ops.c ottomalloc.o
+	$(CC) $(CFLAGS) -Wall -o $@ tests/fuzz_ops.c ottomalloc.o $(LIBS)
 
 fuzz: tests/fuzz_ops
 	@rc=0; for o in $(FUZZ_OPTS); do \
@@ -204,7 +209,7 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:

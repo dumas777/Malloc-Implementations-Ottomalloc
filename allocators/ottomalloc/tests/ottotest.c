@@ -329,6 +329,32 @@ t_realloc_null(void)
 }
 
 /*
+ * A mapping at exactly addr, or MAP_FAILED.  A plain hint is not enough:
+ * FreeBSD's address space randomisation ignores hints, and so may option
+ * M's placement of what the test probes around.
+ */
+#if defined(MAP_EXCL)
+#define EXACT_MAP	(MAP_FIXED | MAP_EXCL)		/* FreeBSD */
+#elif defined(MAP_FIXED_NOREPLACE)
+#define EXACT_MAP	MAP_FIXED_NOREPLACE		/* Linux 4.17 */
+#else
+#define EXACT_MAP	0				/* a hint only */
+#endif
+
+static void *
+map_at(void *addr, size_t len)
+{
+	void *q = mmap(addr, len, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE | EXACT_MAP, -1, 0);
+
+	if (q != MAP_FAILED && q != addr) {	/* a hint, not followed */
+		munmap(q, len);
+		q = MAP_FAILED;
+	}
+	return q;
+}
+
+/*
  * Growing a large allocation in place must never clobber a mapping that
  * already sits right after it (checks the __MAP_NOREPLACE shim).
  */
@@ -352,14 +378,11 @@ t_realloc_no_clobber(void)
 
 		p = otto_malloc(sz);
 		CHECK(p != NULL);
-		q = mmap(p + sz, pg, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		CHECK(q != MAP_FAILED);
-		if (q == p + sz) {
+		q = map_at(p + sz, pg);
+		if (q != MAP_FAILED) {
 			s = q;
 			break;
 		}
-		munmap(q, pg);
 		q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
 		    MAP_ANON | MAP_PRIVATE, -1, 0);
 		CHECK(q != MAP_FAILED);
@@ -407,12 +430,10 @@ t_realloc_grows_in_place(void)
 		CHECK(p != NULL);
 		munmap(r + 2 * sz, sz);
 		/* is the next 64 KiB free?  probe by mapping it, then undo */
-		q = mmap(p + sz, sz, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		CHECK(q != MAP_FAILED);
-		munmap(q, sz);
-		if (q != p + sz)
+		q = map_at(p + sz, sz);
+		if (q == MAP_FAILED)
 			continue;	/* occupied; leak p and try again */
+		munmap(q, sz);
 		fill(p, sz, 5);
 		q = otto_realloc(p, 2 * sz);
 #if !defined(OTTO_TEST_HINT_ONLY)
@@ -1433,12 +1454,10 @@ t_realloc_no_canary_leak_grow(void)
 		p = otto_malloc(n);
 		CHECK(p != NULL);
 		munmap(r + 2 * sz, sz);
-		q = mmap(p + sz, sz, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		CHECK(q != MAP_FAILED);
-		munmap(q, sz);
-		if (q != p + sz)
+		q = map_at(p + sz, sz);
+		if (q == MAP_FAILED)
 			continue;
+		munmap(q, sz);
 		memset(p, 0, n);
 		q = otto_realloc(p, 2 * sz);
 		CHECK(q != NULL);
@@ -1958,6 +1977,9 @@ check_sealed(void)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
 	uintptr_t a[6];
+#if !defined(SYS_mseal)
+	const char *o = getenv("OTTO_MALLOC_OPTIONS");
+#endif
 
 	otto_test_sealed_areas(a);
 	CHECK(a[2] != 0 && a[5] == 0);
@@ -1968,6 +1990,11 @@ check_sealed(void)
 	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
 		fprintf(stderr, "options page made writable again\n");
 	CHECK(mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) != 0);
+	/* S turns the caches off: then there are no cache arrays */
+	if (o != NULL && strchr(o, 'S') != NULL) {
+		CHECK(a[4] == 0);
+		return;
+	}
 	CHECK(a[4] != 0);
 	CHECK(mprotect((void *)(a[4] & ~(uintptr_t)(pg - 1)), pg,
 	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);

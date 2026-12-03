@@ -2,7 +2,7 @@
 
 **Scope:** the current port. That is OpenBSD `lib/libc/stdlib/malloc.c` rev 1.303 (`openbsd/malloc.c`) plus everything ottomalloc adds: `ottomalloc.c`, `compat/`, the build and the API in `ottomalloc.h`.
 **Date:** 2026-11-28; fixes #12 to #21 and the build hardening below added on 2026-11-30, and #22 to #24 on 2026-12-03, ported from obsdmalloc (a sibling port of the same `malloc.c` that replaces the system allocator).
-**Tested on:** Linux x86_64 (glibc 2.41, gcc 14, clang 19). FreeBSD and aarch64 have been reviewed for portability but not run.
+**Tested on:** Linux x86_64 (glibc 2.41, gcc 14, clang 19). FreeBSD 15.1 amd64 (gcc and clang, in a VM) since 2026-12-03. aarch64 has been reviewed for portability but not run.
 **Earlier review:** the 2010-based port is covered in this file's version at the `ottomalloc-2010-fixed` tag (`git show ottomalloc-2010-fixed:allocators/ottomalloc/SECURITY_REVIEW.md`).
 
 ## Method
@@ -68,7 +68,7 @@
 - **Random placement (#23)** costs page tables: scattered mappings share fewer of them. Each kept pool-descriptor block (see dlopen/dlclose below) now takes 3 mappings of its own instead of merging its guard pages with a neighbour's.
 - **The options file's owner check (#20) is untested:** a test can only create files it owns itself. The mode check is tested.
 
-- **Not run on FreeBSD or aarch64.** The code has no architecture-specific paths besides page size, which is detected at build time and checked at startup. The FreeBSD paths (`MAP_EXCL`, `MAP_NOCORE`, `issetugid`, `getprogname`) are reviewed but untested.
+- **Not run on aarch64.** The code has no architecture-specific paths besides page size, which is detected at build time and checked at startup.
 - **The setuid path is untested:** it needs root (`tests/suid.c`).
 - **A double free after the chunk was handed out again is undetectable by design.** The second free looks like the new owner's legitimate free. `F` and `C` narrow other windows.
 - **dlopen/dlclose (mitigated):** each load/unload cycle leaked all allocator memory, about 57 mappings and 17 MB with full caches. The library now sets up its pools on first use. On unload and at exit, if nothing is allocated, it releases the region tables, cached pages, cache arrays and chunk bookkeeping. It deliberately keeps the pool descriptors: one mapping with guard pages, about 56 KB for 8 pools. At exit a still-running thread may hold a pointer to its pool, and there is no portable way to tell dlclose() from exit. If anything is still allocated at unload, nothing is released.
