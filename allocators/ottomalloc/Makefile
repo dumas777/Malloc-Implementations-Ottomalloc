@@ -96,9 +96,12 @@ tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
 	    tests/ottomalloc_wrongpage.o $(LIBS)
 
 # The library again, with every uninitialised local filled with a garbage
-# pattern, so reads of uninitialised variables misbehave reliably.
+# pattern, so reads of uninitialised variables misbehave reliably.  Option
+# M's search also stops at 2^46 there, so on x86_64 the kernel maps above
+# it, as 48-bit aarch64 kernels do above the normal 2^47 (OTTO FIX #23).
 tests/ottomalloc_pattern.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -ftrivial-auto-var-init=pattern \
+	    -DOTTO_VA_MAX_SHIFT=46 \
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 

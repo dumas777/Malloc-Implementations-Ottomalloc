@@ -16,6 +16,9 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -31,6 +34,11 @@
 int	otto_test_pool_count(void);
 void	otto_test_set_pool_index(int, int);
 void	otto_malloc_lock(int);		/* hidden, but linked in */
+int	otto_test_randmap_on(void);
+void	otto_test_randmap_range(uintptr_t *);
+uintptr_t otto_test_randmap_window(void);
+void	otto_test_randmap_fail(int);
+void	otto_test_sealed_areas(uintptr_t *);
 
 #define TIMEOUT_SECS	60
 
@@ -1771,6 +1779,259 @@ t_fork_threads(void)
 		pthread_join(t[i], NULL);
 }
 
+/*
+ * OTTO FIX (#23), option M (the default): mappings land at random
+ * addresses, as every mmap() does on OpenBSD.  Linux and FreeBSD randomise
+ * only where the mapping area starts and then pack mappings next to each
+ * other, so an overflow off the end of one large block ran into the next,
+ * and one leaked address gave away the others.  Of 64 large blocks
+ * allocated in a row, few may lie within 1 MiB of the one before (kernel
+ * placement: all of them; random placement in 64 MiB windows: about 2).
+ * With only a hint, which FreeBSD's kernel ignores, there is nothing to
+ * check.
+ */
+static void
+t_mmap_scattered(void)
+{
+#if !defined(OTTO_TEST_HINT_ONLY)
+	enum { N = 64 };
+	size_t sz = 256 * 1024;
+	char *p[N];
+	int i, close = 0;
+
+	for (i = 0; i < N; i++) {
+		p[i] = otto_malloc(sz);
+		CHECK(p[i] != NULL);
+		p[i][0] = 1;
+	}
+	for (i = 1; i < N; i++) {
+		uintptr_t a = (uintptr_t)p[i - 1], b = (uintptr_t)p[i];
+
+		if ((a > b ? a - b : b - a) < 1024 * 1024)
+			close++;
+	}
+	if (close > 16)
+		fprintf(stderr, "%d of %d blocks next to the previous one\n",
+		    close, N - 1);
+	CHECK(close <= 16);
+	for (i = 0; i < N; i++)
+		otto_free(p[i]);
+#endif
+}
+
+/* Option M is on by default; m turns it off, a later M on again. */
+static void
+t_randmap_option(void)
+{
+	const char *o = getenv("OTTO_MALLOC_OPTIONS");
+	int want = o == NULL || strrchr(o, 'm') == NULL ||
+	    (strrchr(o, 'M') != NULL && strrchr(o, 'M') > strrchr(o, 'm'));
+
+	otto_free(otto_malloc(1));		/* options are read */
+	CHECK(otto_test_randmap_on() == want);
+}
+
+/*
+ * Option M's range must hold neither this thread's stack (its growth
+ * space below it) nor the space the system keeps for the data segment,
+ * where that is finite (FreeBSD: 32 GB).  FreeBSD maps from the bottom
+ * up, just above that space; FreeBSD 15 also places the main stack low.
+ * Where the kernel maps above the highest address tried (48-bit aarch64,
+ * near 2^48; the pattern build lowers the cap so that x86_64 has it too),
+ * there must still be a range.
+ */
+static void
+t_randmap_range(void)
+{
+	extern char end;
+	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
+	struct rlimit rl;
+
+	otto_free(otto_malloc(1));
+	otto_test_randmap_range(r);
+#if !defined(OTTO_TEST_HINT_ONLY)
+	CHECK(r[1] != 0);		/* there must be one */
+#endif
+	if (r[1] == 0)
+		return;
+	CHECK(r[0] < r[1]);
+	if (r[0] <= here && here < r[1])
+		fprintf(stderr, "range %#lx..%#lx holds the stack at %#lx\n",
+		    (unsigned long)r[0], (unsigned long)r[1],
+		    (unsigned long)here);
+	CHECK(!(r[0] <= here && here < r[1]));
+	if (getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+	    rl.rlim_cur < ((uintptr_t)1 << 40)) {
+		uintptr_t d1 = d0 + (uintptr_t)rl.rlim_cur;
+
+		CHECK(r[1] <= d0 || r[0] >= d1);
+	}
+}
+
+/*
+ * A fork child starts a new placement window: one that knew the parent's
+ * (it forked a server) would know where the child's next mappings go.
+ */
+static void
+t_fork_new_window(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(300000));	/* a mapping: there is a window */
+	if (otto_test_randmap_window() == 0)
+		return;			/* no option M here */
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(otto_test_randmap_window() != 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * When no random address can be had (a crowded address space, Linux's
+ * limit on the number of mappings), the kernel places the mapping: an
+ * allocation never fails for want of a random spot.
+ */
+static void
+t_randmap_fallback(void)
+{
+	char *p[8];
+	int i;
+
+	otto_test_randmap_fail(1);
+	for (i = 0; i < 8; i++) {
+		p[i] = otto_malloc(300000);
+		CHECK(p[i] != NULL);
+		memset(p[i], 1, 300000);
+	}
+	otto_test_randmap_fail(0);
+	for (i = 0; i < 8; i++)
+		otto_free(p[i]);
+}
+
+/*
+ * Can this kernel lock a mapping's protection for good?  Asked of a
+ * scratch mapping, independently of the library: Linux 6.10+ mseal(2),
+ * FreeBSD's PROT_MAX.  0: the library cannot either, nothing to check.
+ */
+static int
+kernel_can_seal(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	int ok = 0;
+	void *p;
+
+#if defined(SYS_mseal)
+	p = mmap(NULL, pg, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	ok = syscall(SYS_mseal, p, pg, 0) == 0 &&
+	    mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
+	if (!ok)
+		munmap(p, pg);
+#elif defined(PROT_MAX)
+	p = mmap(NULL, pg, PROT_READ | PROT_MAX(PROT_READ),
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	ok = mprotect(p, pg, PROT_READ | PROT_WRITE) != 0;
+	munmap(p, pg);
+#else
+	(void)pg;
+	(void)p;
+#endif
+	return ok;
+}
+
+/*
+ * OTTO FIX (#24): what OpenBSD makes immutable (mimmutable(2)) is sealed
+ * where the kernel can.  The guard pages of the pool block can never be
+ * made writable.  With FreeBSD's PROT_MAX the options page cannot be
+ * made writable again, nor the cache arrays executable.  Linux's mseal
+ * also forbids unmapping, so there only the pool block is sealed (the
+ * options page is in the library's data, which dlclose() unmaps).
+ */
+static void
+check_sealed(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t a[6];
+
+	otto_test_sealed_areas(a);
+	CHECK(a[2] != 0 && a[5] == 0);
+	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
+	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
+	    PROT_READ | PROT_WRITE) != 0);
+#if !defined(SYS_mseal)
+	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
+		fprintf(stderr, "options page made writable again\n");
+	CHECK(mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) != 0);
+	CHECK(a[4] != 0);
+	CHECK(mprotect((void *)(a[4] & ~(uintptr_t)(pg - 1)), pg,
+	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
+#endif
+}
+
+static void
+t_sealed(void)
+{
+	otto_free(otto_malloc(1));
+	if (!kernel_can_seal())
+		return;
+	check_sealed();
+}
+
+/*
+ * A refusal (EPERM, EACCES: a sandbox; ENOSYS: an old kernel) turns
+ * sealing off and the program goes on; OTTO_TEST_SEAL_ERRNO makes every
+ * seal fail with that errno.  Any other failure aborts (sealed_einval).
+ */
+static void
+t_seal_refused(void)
+{
+	uintptr_t a[6];
+	char *p = otto_malloc(100);
+
+	CHECK(p != NULL);
+	memset(p, 1, 100);
+	otto_free(p);
+	otto_test_sealed_areas(a);
+	CHECK(a[5] == 1);
+}
+
+/*
+ * A fork child never seals: a sandbox set up after startup may kill a
+ * process on an unknown system call.  Here the pools are first set up in
+ * the child, after a fork before any allocation.
+ */
+static void
+t_fork_no_seal(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		uintptr_t a[6];
+		size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+
+		otto_free(otto_malloc(1));
+		otto_test_sealed_areas(a);
+		if (a[5] != 1)
+			_exit(1);
+		/* not sealed: the guard page can be made readable again */
+		if (mprotect((void *)a[2], pg, PROT_READ) != 0)
+			_exit(2);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	t_sealed();			/* the parent still seals */
+}
+
 /* -------------------------------------------------------------- table */
 
 enum expect { E_OK, E_ABORT, E_SEGV };
@@ -1787,6 +2048,21 @@ struct test {
 
 static const struct test tests[] = {
 	{ "small_sizes",	t_small_sizes,		NULL,	E_OK, NULL },
+	{ "mmap_scattered",	t_mmap_scattered,	NULL,	E_OK, NULL },
+	{ "mmap_scattered_S",	t_mmap_scattered,	OPT("S"), E_OK, NULL },
+	{ "randmap_option",	t_randmap_option,	NULL,	E_OK, NULL },
+	{ "randmap_option_m",	t_randmap_option,	OPT("m"), E_OK, NULL },
+	{ "randmap_option_mM",	t_randmap_option,	OPT("mM"), E_OK, NULL },
+	{ "randmap_range",	t_randmap_range,	NULL,	E_OK, NULL },
+	{ "randmap_fallback",	t_randmap_fallback,	NULL,	E_OK, NULL },
+	{ "fork_new_window",	t_fork_new_window,	NULL,	E_OK, NULL },
+	{ "sealed",		t_sealed,		NULL,	E_OK, NULL },
+	{ "sealed_S",		t_sealed,		OPT("S"), E_OK, NULL },
+	{ "seal_refused_eperm",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=1", E_OK, NULL },
+	{ "seal_refused_eacces", t_seal_refused, "OTTO_TEST_SEAL_ERRNO=13", E_OK, NULL },
+	{ "seal_einval_aborts",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=22", E_ABORT,
+	    "mimmutable1 failed" },
+	{ "fork_no_seal",	t_fork_no_seal,		NULL,	E_OK, NULL },
 	{ "small_sizes_S",	t_small_sizes,		OPT("S"), E_OK, NULL },
 	{ "large_sizes",	t_large_sizes,		NULL,	E_OK, NULL },
 	{ "bigcache_1_slot",	t_bigcache_tiny,	OPT("<<<<<<"), E_OK, NULL },

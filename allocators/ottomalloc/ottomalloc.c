@@ -38,8 +38,12 @@
 #include <sys/param.h>
 #include <sys/queue.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/syscall.h>	/* SYS_mseal */
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -108,8 +112,10 @@
 #define DEF_WEAK(x)
 #define PROTO_NORMAL(x)
 
-/* mimmutable(2) is OpenBSD-only; the mappings simply stay mutable. */
-#define mimmutable(addr, len)	((void)(addr), (void)(len), 0)
+/* mimmutable(2): otto_mimmutable(), below malloc.c (OTTO FIX #24) */
+static int	otto_mimmutable(void *, size_t);
+static int	otto_seal_off;		/* OTTO FIX (#24) */
+#define mimmutable(addr, len)	otto_mimmutable((addr), (len))
 
 /* Program name for diagnostics. */
 static const char *
@@ -176,21 +182,41 @@ otto_explicit_bzero(void *p, size_t n)
 
 /*
  * mmap(2) wrapper; on Linux it also implements MAP_CONCEAL (OTTO FIX #3).
+ * Mappings at no particular address get a random one (option M, OTTO FIX
+ * #23: otto_randmap(), below malloc.c, which it needs).
+ *
+ * OTTO FIX (#22): where a mapping's maximum protection is fixed when it is
+ * made (NetBSD's PaX MPROTECT, on for every program by default), memory
+ * malloc.c maps PROT_NONE could never be made read/write again, and every
+ * such mprotect() failed.  PROT_MPROTECT() allows read/write -- never
+ * execute -- later.  From obsdmalloc (OBM FIX #12).
  */
+static void	 otto_randmap_setup(void);
+static void	*otto_randmap(size_t, int, int, int, off_t);
+
 static void *
 otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
 	void *p;
 
+	int f = flags;
+
+#if defined(PROT_MPROTECT)
+	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
+#endif
 #if defined(OTTO_CONCEAL_BY_MADVISE)
-	p = mmap(addr, len, prot, flags & ~MAP_CONCEAL, fd, off);
+	f &= ~MAP_CONCEAL;
+#endif
+	/* option M (OTTO FIX #23): a random address, else the kernel's */
+	p = addr == NULL ? otto_randmap(len, prot, f, fd, off) : MAP_FAILED;
+	if (p == MAP_FAILED)
+		p = mmap(addr, len, prot, f, fd, off);
+#if defined(OTTO_CONCEAL_BY_MADVISE)
 	if (p != MAP_FAILED && (flags & MAP_CONCEAL) &&
 	    madvise(p, len, MADV_DONTDUMP) != 0) {
 		munmap(p, len);
 		return MAP_FAILED;
 	}
-#else
-	p = mmap(addr, len, prot, flags, fd, off);
 #endif
 	return p;
 }
@@ -303,6 +329,311 @@ otto_dprintf(int fd, const char *fmt, ...)
 
 #undef dprintf
 #undef vdprintf
+
+/*
+ * OTTO FIX (#23), option M (on by default): every mapping made at no
+ * particular address goes to a random one, as all mmap()s do on OpenBSD,
+ * whose malloc relies on that.  Linux and FreeBSD randomise only where the
+ * mapping area starts and then pack mappings together: an overflow off the
+ * end of one large block ran into the next, and one leaked address gave
+ * away the others.  From obsdmalloc (OBM FIX #15).
+ *
+ * Mappings go to random pages inside a 64 MiB window, itself at a random
+ * aligned place on the free side of where the kernel puts mappings
+ * (otto_randmap_setup(), called from omalloc_init()), and the window moves
+ * every 256 mappings or when two spots in it were taken.  Fully random
+ * addresses would cost a page table page for nearly every mapping.  Larger
+ * mappings get an address anywhere in the range.  mmap() is asked for
+ * exactly that address and never to replace what is there (MAP_FIXED |
+ * __MAP_NOREPLACE; with neither, only a hint).  A few tries, then the
+ * kernel's choice: a crowded address space never fails an allocation.
+ * The range and the option are in mopts, read-only after setup.
+ */
+#define OTTO_RWIN_SHIFT		26		/* 64 MiB windows */
+#define OTTO_RWIN_USES		256		/* mappings per window */
+#define OTTO_RANDMAP_TRIES	4
+
+static _Atomic(uintptr_t) otto_rwin;		/* current window, 0: none */
+static atomic_uint otto_rwin_uses;
+#ifdef OTTO_TEST_HOOKS
+static int otto_randmap_fail;
+#endif
+
+/* a uniformly random page in [lo, lo + n pages) */
+static uintptr_t
+otto_random_page(uintptr_t lo, uintptr_t n)
+{
+	uint64_t r = (uint64_t)arc4random() << 32 | arc4random();
+
+	return lo + (uintptr_t)(r % n) * MALLOC_PAGESIZE;
+}
+
+/*
+ * Where to place mappings.  A few probe mappings show where the kernel
+ * maps (with ASLR they vary).  Linux maps from the top down: its mappings
+ * start high, and the space from 4 GiB up to them is free.  FreeBSD maps
+ * from the bottom up, starting just above the space it keeps for the data
+ * segment (brk, up to 32 GB): the free space is above its mappings, and a
+ * range below them put every mapping in the data segment's space.  So the
+ * space below is used only when the kernel maps in the upper half of the
+ * address space, and the space above otherwise.  The top of the address
+ * space comes from the kernel too (otto_va_top()): FreeBSD 15 randomises
+ * the main stack low, so the stack cannot mark it.  The range never holds
+ * this thread's stack and its growth space.
+ */
+#define OTTO_RANDMAP_PROBES	4
+#ifndef OTTO_VA_MAX_SHIFT		/* a test build lowers it */
+#define OTTO_VA_MAX_SHIFT	47
+#endif
+
+/* Whether the kernel maps a page at exactly a (and nothing was there). */
+static int
+otto_va_ok(uintptr_t a)
+{
+	void *p = mmap((void *)a, MALLOC_PAGESIZE, PROT_NONE,
+	    MAP_ANON | MAP_PRIVATE | (MAP_FIXED | __MAP_NOREPLACE), -1, 0);
+
+	if (p == MAP_FAILED)
+		return 0;
+	munmap(p, MALLOC_PAGESIZE);
+	return (uintptr_t)p == a;
+}
+
+/*
+ * The top of the address space, as the highest 64 MiB-aligned address
+ * the kernel maps at, at most 2^47 (OTTO_VA_MAX_SHIFT; some programs keep
+ * tags in the upper bits of pointers): the highest power of two from
+ * there down to 2^36,
+ * then narrowed down between it and the next (NetBSD's top is just under
+ * 2^47).  0 if none (the address only a hint, and ignored).
+ */
+static uintptr_t
+otto_va_top(void)
+{
+	uintptr_t wsz = (uintptr_t)1 << OTTO_RWIN_SHIFT, good = 0, bad, mid;
+	int s, saved_errno = errno;
+
+	for (s = OTTO_VA_MAX_SHIFT; s >= 36; s--)
+		if (otto_va_ok(((uintptr_t)1 << s) - wsz)) {
+			good = ((uintptr_t)1 << s) - wsz;
+			break;
+		}
+	if (good != 0 && s < OTTO_VA_MAX_SHIFT) {
+		bad = ((uintptr_t)1 << (s + 1)) - wsz;
+		while (bad - good > wsz) {
+			mid = good + (((bad - good) / 2) & ~(wsz - 1));
+			if (otto_va_ok(mid))
+				good = mid;
+			else
+				bad = mid;
+		}
+	}
+	errno = saved_errno;
+	return good;
+}
+
+static void
+otto_randmap_setup(void)
+{
+	uintptr_t wsz = (uintptr_t)1 << OTTO_RWIN_SHIFT, kmin = UINTPTR_MAX;
+	uintptr_t kmax = 0, lo4 = (uintptr_t)1 << 32;
+	uintptr_t here = (uintptr_t)&kmin, gap, top, lo, hi;
+	void *k[OTTO_RANDMAP_PROBES];
+	struct rlimit rl;
+	int i, n = 0;
+
+	mopts.randmap_lo = mopts.randmap_hi = 0;
+	for (i = 0; i < OTTO_RANDMAP_PROBES; i++) {
+		k[i] = mmap(NULL, MALLOC_PAGESIZE, PROT_NONE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (k[i] == MAP_FAILED)
+			break;
+		n++;
+		if ((uintptr_t)k[i] < kmin)
+			kmin = (uintptr_t)k[i];
+		if ((uintptr_t)k[i] > kmax)
+			kmax = (uintptr_t)k[i];
+	}
+	for (i = 0; i < n; i++)
+		munmap(k[i], MALLOC_PAGESIZE);
+	top = otto_va_top();
+	if (n == 0 || top == 0)
+		return;
+	/* the kernel maps above the 2^47 cap (aarch64, 48-bit): all below it */
+	if (kmin > top)
+		kmin = top;
+	kmin &= ~(wsz - 1);
+	kmax = (kmax + 2 * wsz) & ~(wsz - 1);
+	if (kmin - lo4 > top - kmin && kmin > lo4) {
+		lo = lo4;		/* the kernel maps high: below it */
+		hi = kmin;
+	} else {
+		lo = kmax;		/* the kernel maps low: above it */
+		hi = top;
+	}
+	/* not this thread's stack, nor its growth (at least 512 MiB + 4 GiB) */
+	gap = (uintptr_t)512 << 20;
+	if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_max != RLIM_INFINITY &&
+	    rl.rlim_max > gap && rl.rlim_max < ((uintptr_t)1 << 40))
+		gap = (uintptr_t)rl.rlim_max;
+	gap += (uintptr_t)4 << 30;
+	if (here >= lo && here < hi) {
+		if (here - lo > hi - here)
+			hi = here > gap ? (here - gap) & ~(wsz - 1) : lo;
+		else
+			lo = (here + 2 * wsz) & ~(wsz - 1);
+	}
+	if (hi > lo && hi - lo >= 4 * wsz) {
+		mopts.randmap_lo = lo;
+		mopts.randmap_hi = hi;
+	}
+}
+
+static void *
+otto_randmap(size_t len, int prot, int flags, int fd, off_t off)
+{
+	uintptr_t lo = mopts.randmap_lo, hi = mopts.randmap_hi;
+	uintptr_t win, a, wsz = (uintptr_t)1 << OTTO_RWIN_SHIFT;
+	void *p;
+	int t;
+
+	if (!mopts.randmap || hi == 0 || len == 0 || len > (hi - lo) / 2)
+		return MAP_FAILED;
+#ifdef OTTO_TEST_HOOKS
+	if (otto_randmap_fail)
+		return MAP_FAILED;
+#endif
+	for (t = 0; t < OTTO_RANDMAP_TRIES; t++) {
+		if (len > wsz / 2)
+			a = otto_random_page(lo, (hi - lo - len) /
+			    MALLOC_PAGESIZE);
+		else {
+			win = atomic_load_explicit(&otto_rwin,
+			    memory_order_relaxed);
+			/*
+			 * A new window: none yet, used up, or crowded (two
+			 * spots in it taken; one taken spot is no reason).
+			 * Windows are aligned, so that each needs at most
+			 * 32 page table pages.
+			 */
+			if (win == 0 || t > 1 ||
+			    (t == 0 && atomic_fetch_add_explicit(
+			    &otto_rwin_uses, 1, memory_order_relaxed) %
+			    OTTO_RWIN_USES == 0)) {
+				win = otto_random_page(lo, (hi - lo - wsz) /
+				    MALLOC_PAGESIZE) & ~(wsz - 1);
+				atomic_store_explicit(&otto_rwin, win,
+				    memory_order_relaxed);
+			}
+			a = otto_random_page(win, (wsz - len) /
+			    MALLOC_PAGESIZE + 1);
+		}
+		p = mmap((void *)a, len, prot, flags | (MAP_FIXED | __MAP_NOREPLACE),
+		    fd, off);
+		if (p != MAP_FAILED)
+			return p;
+	}
+	return MAP_FAILED;
+}
+
+/*
+ * OTTO FIX (#24): mimmutable(2).  OpenBSD makes the options page (option
+ * values, the table of pools), the block of pool descriptors with its
+ * guard pages, and each pool's cache arrays immutable, so that not even
+ * code able to call mprotect() can make the page writable or the guard
+ * pages accessible.  Before, this was a no-op here.  From obsdmalloc
+ * (OBM FIX #16).
+ *   FreeBSD: PROT_MAX; the protection can never be raised.  PROT_MAX(
+ *	PROT_NONE) is 0, meaning "no maximum", so the guard pages get
+ *	read-only as theirs: never writable.  Unmapping stays possible.
+ *   Linux 6.10+: mseal(2), which also forbids munmap, so only the block of
+ *	pool descriptors is sealed, which this library keeps for good
+ *	anyway (see Unload/exit).  The options page is in the library's own
+ *	data, which dlclose() must unmap, and the cache arrays are unmapped
+ *	on unload (otto_release_all()).
+ *   Elsewhere: nothing.
+ * The three calls are told apart by what they are given: the options page
+ * by its address, the pool block because no pool is set up yet when it
+ * comes, the cache arrays because pools are.
+ *
+ * Refused is not an error: a kernel without mseal (ENOSYS), or a sandbox
+ * that filters system calls (seccomp in containers and systemd services
+ * fails one it does not know with EPERM or EACCES), leaves the process as
+ * unsealed as one on such a kernel; aborting there would kill every
+ * program.  Any other failure returns -1 and malloc.c aborts.  After one
+ * refusal nothing more is tried, and a fork child never seals
+ * (otto_seal_off): a sandbox set up after startup may kill a process on
+ * an unknown system call, and a child that sets up the pools first would.
+ */
+static uintptr_t otto_sealed_block;	/* for the tests */
+static size_t otto_sealed_block_len;
+
+static int
+otto_seal(void *p, size_t len, int prot)
+{
+	int r = 0;
+
+#if defined(SYS_mseal)
+	(void)prot;
+	r = (int)syscall(SYS_mseal, p, len, 0);
+#elif defined(PROT_MAX)
+	r = mprotect(p, len, prot | PROT_MAX(prot != PROT_NONE ? prot :
+	    PROT_READ));
+#else
+	(void)p;
+	(void)len;
+	(void)prot;
+#endif
+#ifdef OTTO_TEST_HOOKS
+	if (getenv("OTTO_TEST_SEAL_ERRNO") != NULL) {
+		r = -1;
+		errno = atoi(getenv("OTTO_TEST_SEAL_ERRNO"));
+	}
+#endif
+	return r;
+}
+
+static int
+otto_mimmutable(void *addr, size_t len)
+{
+	char *p = addr;
+	int saved_errno = errno, r = 0;
+
+	if (addr != (void *)&malloc_readonly && mopts.malloc_pool[0] == NULL) {
+		otto_sealed_block = (uintptr_t)p;
+		otto_sealed_block_len = len;
+	}
+	if (otto_seal_off)
+		return 0;
+	if (addr == (void *)&malloc_readonly) {
+#if !defined(SYS_mseal)
+		r = otto_seal(p, len, PROT_READ);
+#endif
+	} else if (mopts.malloc_pool[0] == NULL) {
+#if defined(SYS_mseal)
+		r = otto_seal(p, len, PROT_NONE);
+#else
+		r = otto_seal(p, MALLOC_PAGESIZE, PROT_NONE);
+		if (r == 0)
+			r = otto_seal(p + MALLOC_PAGESIZE,
+			    len - 2 * MALLOC_PAGESIZE, PROT_READ | PROT_WRITE);
+		if (r == 0)
+			r = otto_seal(p + len - MALLOC_PAGESIZE,
+			    MALLOC_PAGESIZE, PROT_NONE);
+#endif
+	} else {
+#if !defined(SYS_mseal)
+		r = otto_seal(p, len, PROT_READ | PROT_WRITE);
+#endif
+	}
+	if (r != 0 && (errno == ENOSYS || errno == EPERM || errno == EACCES)) {
+		otto_seal_off = 1;
+		r = 0;
+	}
+	if (r == 0)
+		errno = saved_errno;
+	return r;
+}
 
 /* ------------------------------------------------------------------ */
 /* Glue                                                               */
@@ -455,6 +786,12 @@ static void
 otto_atfork_child(void)
 {
 	u_int i;
+
+	otto_seal_off = 1;		/* see otto_mimmutable() */
+
+	/* a new placement window, not the parent's (option M, OTTO FIX #23) */
+	atomic_store_explicit(&otto_rwin, 0, memory_order_relaxed);
+	atomic_store_explicit(&otto_rwin_uses, 0, memory_order_relaxed);
 
 	if (mopts.malloc_pool[1] != NULL)	/* pools set up */
 		for (i = 0; i < mopts.malloc_mutexes; i++)
@@ -849,6 +1186,57 @@ int
 otto_test_pool_count(void)
 {
 	return mopts.malloc_pool[1] == NULL ? 0 : (int)mopts.malloc_mutexes;
+}
+
+/*
+ * What otto_mimmutable() sealed (OTTO FIX #24): the options page, the
+ * block of pool descriptors with its guard pages, pool 1's cache arrays,
+ * each as address and length; and whether sealing is off.
+ */
+void	otto_test_sealed_areas(uintptr_t *);
+
+void
+otto_test_sealed_areas(uintptr_t *out)
+{
+	out[0] = (uintptr_t)&malloc_readonly;
+	out[1] = sizeof(malloc_readonly);
+	out[2] = otto_sealed_block;
+	out[3] = otto_sealed_block_len;
+	out[4] = (uintptr_t)(mopts.malloc_pool[1] != NULL ?
+	    mopts.malloc_pool[1]->smallcache[0].pages : NULL);
+	out[5] = otto_seal_off;
+}
+
+/* Option M (OTTO FIX #23): on or off, the range, the current window. */
+int	otto_test_randmap_on(void);
+void	otto_test_randmap_range(uintptr_t *);
+uintptr_t otto_test_randmap_window(void);
+void	otto_test_randmap_fail(int);
+
+int
+otto_test_randmap_on(void)
+{
+	return mopts.randmap;
+}
+
+void
+otto_test_randmap_range(uintptr_t *out)
+{
+	out[0] = mopts.randmap_lo;
+	out[1] = mopts.randmap_hi;
+}
+
+uintptr_t
+otto_test_randmap_window(void)
+{
+	return atomic_load_explicit(&otto_rwin, memory_order_relaxed);
+}
+
+/* every random spot "taken": the kernel's choice must be used */
+void
+otto_test_randmap_fail(int on)
+{
+	otto_randmap_fail = on;
 }
 
 /* Overwrite pool i's lock index. */

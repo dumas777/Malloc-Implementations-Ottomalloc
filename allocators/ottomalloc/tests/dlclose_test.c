@@ -4,6 +4,9 @@
  * (at most 3 VMAs, ~56 KB for 8 pools), which the library deliberately
  * keeps because it cannot tell dlclose() from exit.  Before the library
  * released its pools on unload, a cycle leaked ~57 mappings and ~17 MB.
+ * With option M (random placement) each kept block lies alone, so its
+ * guard pages no longer merge with a neighbour's: 3 VMAs every cycle,
+ * plus a fixed SLACK for libc's and ld.so's own (~20 measured).
  * Linux only: counts /proc/self/maps lines and reads VmSize.
  */
 #include <dlfcn.h>
@@ -16,6 +19,7 @@
 #endif
 
 #define CYCLES	100
+#define SLACK	50
 
 #if defined(__linux__)
 static long
@@ -104,7 +108,7 @@ main(void)
 			return 1;
 	maps1 = count_maps();
 	vm1 = vmsize_kb();
-	if (maps1 - maps0 <= 3 * CYCLES && vm1 - vm0 <= 64 * CYCLES) {
+	if (maps1 - maps0 <= 3 * CYCLES + SLACK && vm1 - vm0 <= 64 * CYCLES) {
 		printf("%-24s ok (+%ld mappings, +%ld KB over %d cycles)\n",
 		    "dlclose_no_leak", maps1 - maps0, vm1 - vm0, CYCLES);
 		return 0;

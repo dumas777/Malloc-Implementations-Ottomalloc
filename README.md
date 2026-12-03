@@ -34,6 +34,8 @@ The option letters are OpenBSD's (see its `malloc(3)`), read from:
 
 Every detected error is fatal: the library prints a diagnostic and calls `abort()`.
 
+One letter is ottomalloc's own: `M` (on by default) puts every mapping the allocator makes at a random address, as OpenBSD's kernel does for every `mmap()`; Linux and FreeBSD pack mappings together, so an overflow off the end of one large block runs into the next. `m` turns it off.
+
 ### The options file
 
 `/etc/ottomalloc.conf` sets options for every program that uses ottomalloc. It takes the place of OpenBSD's `vm.malloc_conf` sysctl, but its format is simpler: the first line is just the option letters, exactly as you would write them in `OTTO_MALLOC_OPTIONS`. There is no `vm.malloc_conf=` prefix and no `KEY=value` syntax, and any lines after the first are ignored.

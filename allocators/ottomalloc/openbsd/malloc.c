@@ -270,6 +270,8 @@ struct malloc_readonly {
 #endif
 	u_int32_t malloc_canary;	/* Matched against ones in pool */
 	uint64_t canary_key;		/* secret for canary bytes, OTTO FIX (#16) */
+	int	randmap;		/* M: random placement, OTTO FIX (#23) */
+	uintptr_t randmap_lo, randmap_hi; /* where (hi 0: nowhere) */
 };
 
 
@@ -483,6 +485,12 @@ omalloc_parseopt(char opt)
 		if (mopts.def_malloc_junk < 2)
 			mopts.def_malloc_junk++;
 		break;
+	case 'm':			/* OTTO FIX (#23) */
+		mopts.randmap = 0;
+		break;
+	case 'M':
+		mopts.randmap = 1;
+		break;
 	case 'r':
 		mopts.malloc_realloc = 0;
 		break;
@@ -531,6 +539,7 @@ omalloc_init(void)
 	mopts.malloc_mutexes = 8;
 	mopts.def_malloc_junk = 1;
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
+	mopts.randmap = 1;		/* OTTO FIX (#23) */
 
 	for (i = 0; i < 3; i++) {
 		switch (i) {
@@ -590,6 +599,7 @@ omalloc_init(void)
 		    (u_char)mopts.chunk_canaries == SOME_JUNK ||
 		    (u_char)mopts.chunk_canaries == SOME_FREEJUNK);
 	mopts.canary_key = (uint64_t)arc4random() << 32 | arc4random();
+	otto_randmap_setup();		/* OTTO FIX (#23) */
 }
 
 static void

@@ -29,10 +29,13 @@
 - **Options.**
   - Sources, in order: the first line of `/etc/ottomalloc.conf` (instead of `sysctl vm.malloc_conf`); `OTTO_MALLOC_OPTIONS`, through a wrapped getenv, ignored when issetugid; then `otto_malloc_options`.
   - The config file is read only if it is a regular file (#4), owned by root or the effective user and not group- or other-writable (#20); it is opened non-blocking. Its first line is the bare option letters, with no `vm.malloc_conf=` prefix (README).
+- **PaX MPROTECT (#22).** `otto_mmap()` adds `PROT_MPROTECT(PROT_READ | PROT_WRITE)` where defined (NetBSD fixes the maximum protection at mmap time). Never execute. Only NetBSD can show it.
+- **Option `M` (#23, default on; `m` off).** Every `otto_mmap()` with no address asks `otto_randmap()` first: a random page in a 64 MiB window at a random aligned place on the free side of the kernel's mappings (`otto_randmap_setup()`, called from `omalloc_init()`; never this thread's stack, nor the data segment's space; the top of the address space capped at 2^`OTTO_VA_MAX_SHIFT`, 47). The window moves every 256 mappings or after two taken spots; larger mappings go anywhere in the range. `MAP_FIXED | __MAP_NOREPLACE`, 4 tries, then the kernel's choice. A fork child starts a new window. `tests/ottotest_pattern` is built with `-DOTTO_VA_MAX_SHIFT=46`, so x86_64 also tests the kernel mapping above the cap. Copied from obsdmalloc's OBM FIX #15.
+- **Sealing (#24).** `mimmutable()` is `otto_mimmutable()`, which tells upstream's three calls apart (the options page by address, the pool block because no pool exists yet, the cache arrays). FreeBSD: `PROT_MAX` on all three. Linux 6.10+: `mseal` on the pool block only, because mseal forbids `munmap` and the other two are unmapped on `dlclose()`. A refusal (ENOSYS, EPERM, EACCES) sets `otto_seal_off`; anything else aborts ("mimmutable1 failed"). Fork children never seal. Hook env `OTTO_TEST_SEAL_ERRNO` (test objects only).
 - **No `MALLOC_STATS`** (`MALLOC_SMALL`): it needs OpenBSD's `RBT_*`, `utrace` and `ktrace`.
 - **`otto_malloc_usable_size`** is not in upstream. It validates the pointer the way `free` does, also rejects pointers still in the delayed-free list, and returns the requested size when canaries (`C`) are on. For large blocks it must return exactly what `realloc` keeps when it moves one (`sz - guard`), never the page's slack (#11), and with canaries the request recorded for aligned blocks (#18).
 - **Canaries.** Each canary byte is `canary_byte(addr)`, a keyed mix of its address with `mopts.canary_key` (#16), never 0 or junk. Aligned page-sized blocks asked for less record the request in `region_info.req` (+1; 0 = none) and get a canary after it (`REQSIZE()`, #18); `region_info` is 24 bytes, so `MALLOC_INITIAL_REGIONS` is PAGESIZE/32. `orealloc` copies only `datasz` (the request) and `hide_canary()` junks old canary bytes before a block grows in place (#17). `orealloc` rejects pointers into a large block (#13); `recallocarray` with equal sizes validates the block first (#12); in-place growth unmaps pages the kernel put away from the hint (#14).
-- **Sync with obsdmalloc.** obsdmalloc (`~/dev/obsdmalloc`, github.com/dumas777/obsdmalloc) is a sibling port of the same malloc.c that replaces the system allocator. #11 to #21 came from its OBM fixes and hardening; SECURITY_REVIEW.md names each source. When either project fixes something in the shared malloc.c code, check the other.
+- **Sync with obsdmalloc.** obsdmalloc (`~/dev/obsdmalloc`, github.com/dumas777/obsdmalloc) is a sibling port of the same malloc.c that replaces the system allocator. #11 to #24 came from its OBM fixes and hardening; SECURITY_REVIEW.md names each source. When either project fixes something in the shared malloc.c code, check the other.
 - **`aligned_alloc`** follows C17/C23 and accepts any size (#9).
 
 ## Testing
@@ -42,6 +45,7 @@
   - replays of `tests/regressions/*.bin`.
 - `make gnu-test` and `make llvm-test` clean and run `make test` with the GNU and LLVM toolchains. Both must pass. `AR` and `NM` can be overridden.
 - The test programs link objects built with `-DOTTO_TEST_HOOKS` (`tests/ottomalloc_hooks.o` and the pattern and hint-only objects): `otto_test_*` hooks that corrupt internals for the tests. The library never has them.
+- Every test object reads no options file (`TEST_NOCONF`: `/dev/null/ottomalloc.conf`, which cannot exist): a system file such as `CFGSU` made three unit tests fail.
 - `conf_test` sets each options file's mode itself (0644 by default): with a group-writable umask the file would be ignored (#20).
 - There is no mutation driver here (obsdmalloc has `tests/mutate.py`). Mutation-check by hand: undo each part of a fix, confirm a test fails, restore.
 - After any malloc.c change, regenerate `openbsd/patches/ottomalloc-fixes.patch`: keep its header (add an entry for the fix), diff the pristine import (`git show 52e1dda:./openbsd/malloc.c`) against `openbsd/malloc.c` with `--label a/malloc.c --label b/malloc.c`, and check that applying the patch to the pristine file reproduces the source.
@@ -55,4 +59,5 @@
 - Not yet run on FreeBSD, on aarch64, or on 16K/64K-page kernels. clang and llvm are installed on the LMDE VM; it has no aarch64 cross toolchain or qemu-user.
 - `tests/suid.c` is manual and needs root.
 - A raw `clone(2)` child runs no fork handler, so it still repeats the parent's random choices (#19).
-- Each dlopen/dlclose cycle still leaks the pool descriptors (about 56 KB, 2–3 mappings); see Unload/exit above.
+- Each dlopen/dlclose cycle still leaks the pool descriptors (about 56 KB, 3 mappings: with option M each block lies alone); see Unload/exit above. `dlclose_test` allows 3 per cycle plus a fixed slack.
+- #22 (PaX) needs a NetBSD run for its red and green.
