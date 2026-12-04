@@ -20,4 +20,6 @@
 fuzz-*.log
 crash-*
 /tests/dlclose_test
+/tests/static_test
+/otto_probe_static.out
 /tests/log-*.txt

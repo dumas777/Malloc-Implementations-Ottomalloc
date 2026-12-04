@@ -10,6 +10,7 @@ Run everything with `make test` from `allocators/ottomalloc`.
 | `check_pagesize.sh`, `pagesize_test.c` | A build for the wrong page size refuses to start and says why. |
 | `check_exports.sh` | The shared library exports `otto_*` and nothing else. It uses `nm -D`, so it works on ELF systems (Linux, the BSDs) but not macOS. |
 | `dlclose_test.c` | Loading and unloading `libottomalloc.so` 100 times stays within a budget of 3 mappings and 64 KB per cycle (Linux, via `/proc`). |
+| `static_test.c`, `static_open_probe.c` | In a fully static program: allocation from an early constructor, then threads, and fork while another thread allocates (the child frees that thread's block). The probe drops the early allocation where `open()` crashes that early whatever the malloc (DragonFly). Skipped where the compiler cannot link a static program. |
 | `fuzz_ops.c` | An op-sequence fuzzer: its input is a list of allocator calls, and every result is checked against a shadow model. It runs under ASan+UBSan with the built-in driver (`make fuzz`, 1 and 4 threads), under libFuzzer (`make fuzz-libfuzzer CC=clang`), and under TSan (`make tsan`). Replay one input with `OTTO_MALLOC_OPTIONS=<opts> ./tests/fuzz_ops <file>`. |
 | `regressions/`, `replay.sh` | Inputs that once found a bug, replayed by `make test`. Names end in `-<options>-j<threads>.bin`. |
 | `suid.c` | Manual, because it needs root. `OTTO_MALLOC_OPTIONS` is ignored in set-user-ID programs. Instructions are in the file. |

@@ -160,6 +160,20 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
+	early=; \
+	if $(CC) $(CFLAGS) -static -o otto_probe_static.out \
+	    tests/static_open_probe.c $(LIBS) > /dev/null 2>&1 && \
+	    ! (ulimit -c 0; ./otto_probe_static.out) > /dev/null 2>&1; then \
+	    early=-DOTTO_TEST_NO_EARLY_ALLOC; \
+	    echo "static_test: no allocation from an early constructor:" \
+	        "open() crashes there in a static program, whatever the malloc"; \
+	fi; \
+	rm -f otto_probe_static.out; \
+	if $(CC) $(CFLAGS) -Wall $$early -static -o tests/static_test \
+	    tests/static_test.c ottomalloc.o $(LIBS) > tests/log-static-link.txt 2>&1; \
+	then run static ./tests/static_test; else \
+	echo "static_test: $(CC) cannot link a static program here; skipped" \
+	    "(tests/log-static-link.txt)"; fi; \
 	$(MAKE) tests/fuzz_ops >/dev/null 2>&1 || \
 	    echo "replay: no sanitizer runtime to link tests/fuzz_ops with"; \
 	sh tests/replay.sh tests/fuzz_ops tests/fuzz_ops_plain || rc=1; \
@@ -225,7 +239,8 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
+	    otto_probe_static.out \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:

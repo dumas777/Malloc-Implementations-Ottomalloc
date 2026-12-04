@@ -302,6 +302,32 @@ otto_getenv(const char *name)
 void	_malloc_init(int);
 
 /*
+ * OTTO FIX (#28): in a static program on FreeBSD and DragonFly, the
+ * threads library (libthr, libthread_xu) is set up by a constructor of
+ * its own; until then pthread_self() is NULL and every pthread call that
+ * needs the current thread (locking, pthread_setcancelstate,
+ * pthread_atfork) crashes.  Our constructor crashed in pthread_atfork()
+ * on DragonFly, and an allocation from an earlier constructor crashed in
+ * pthread_setcancelstate() on both.  No second thread can exist before
+ * then, so the allocator does without its pthread calls until it can,
+ * and registers its fork handlers on the first pool lock afterwards
+ * (otto_register_atfork_late()).  Always ready elsewhere; a check on
+ * every system would cost a call per lock.  obsdmalloc OBM FIX #10, #18.
+ */
+static inline int
+otto_threads_ready(void)
+{
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+	return pthread_self() != NULL;
+#else
+	return 1;
+#endif
+}
+
+static atomic_int otto_atfork_pending;
+static void	otto_register_atfork_late(void);
+
+/*
  * OTTO FIX (#21): malloc.c reports errors (wrterror) and warnings with
  * dprintf, a cancellation point.  A thread with a cancellation request
  * pending would end there instead of aborting: with a pool lock held,
@@ -315,7 +341,8 @@ void	_malloc_init(int);
 static int
 otto_vdprintf(int fd, const char *fmt, va_list ap)
 {
-	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+	if (otto_threads_ready())
+		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 	return vdprintf(fd, fmt, ap);
 }
 
@@ -696,18 +723,22 @@ otto_malloc_lock(int n)
 	uint32_t bit;
 
 	otto_check_index(n);
+	if (atomic_load_explicit(&otto_atfork_pending, memory_order_relaxed))
+		otto_register_atfork_late();	/* OTTO FIX (#28) */
 	bit = (uint32_t)1 << n;
 	if (otto_held & bit)
 		wrterror(NULL, "recursive call");
 	otto_held |= bit;
-	pthread_mutex_lock(&otto_mutexes[n]);
+	if (otto_threads_ready())
+		pthread_mutex_lock(&otto_mutexes[n]);
 }
 
 void
 otto_malloc_unlock(int n)
 {
 	otto_check_index(n);
-	pthread_mutex_unlock(&otto_mutexes[n]);
+	if (otto_threads_ready())
+		pthread_mutex_unlock(&otto_mutexes[n]);
 	otto_held &= ~((uint32_t)1 << n);
 }
 
@@ -871,10 +902,29 @@ otto_init(void)
 	if (otto_noreplace_works())
 		otto_map_fixed = otto_real_map_fixed;
 #endif
-	pthread_atfork(otto_atfork_prepare, otto_atfork_release,
-	    otto_atfork_child);
+	/* now, or on the first pool lock once threads are ready (#28) */
+	atomic_store_explicit(&otto_atfork_pending, 1, memory_order_relaxed);
+	otto_register_atfork_late();
 	/* The pools are set up on first use: otto_init_pools(). */
 	errno = saved_errno;
+}
+
+/*
+ * Register the fork handlers, once, as soon as the threads library can
+ * be used (OTTO FIX #28).  pthread_atfork() may call malloc: the
+ * system's, never ours, so a pool lock may be held here.
+ */
+static void
+otto_register_atfork_late(void)
+{
+	int expect = 1;
+
+	if (!otto_threads_ready() ||
+	    !atomic_compare_exchange_strong(&otto_atfork_pending, &expect, 0))
+		return;
+	if (pthread_atfork(otto_atfork_prepare, otto_atfork_release,
+	    otto_atfork_child) != 0)
+		wrterror(NULL, "pthread_atfork failed: fork() would be unsafe");
 }
 
 /*
@@ -896,14 +946,20 @@ otto_init_pools(void)
 	 * cancellation points) under otto_init_lock; a thread cancelled
 	 * there would leave it held for good.
 	 */
-	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
-	pthread_mutex_lock(&otto_init_lock);
+	int threads = otto_threads_ready();	/* OTTO FIX (#28) */
+
+	if (threads) {
+		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+		pthread_mutex_lock(&otto_init_lock);
+	}
 	if (!atomic_load_explicit(&otto_ready, memory_order_relaxed)) {
 		_malloc_init(1);
 		atomic_store_explicit(&otto_ready, 1, memory_order_release);
 	}
-	pthread_mutex_unlock(&otto_init_lock);
-	(void)pthread_setcancelstate(cancel, NULL);
+	if (threads) {
+		pthread_mutex_unlock(&otto_init_lock);
+		(void)pthread_setcancelstate(cancel, NULL);
+	}
 	errno = saved_errno;
 }
 
