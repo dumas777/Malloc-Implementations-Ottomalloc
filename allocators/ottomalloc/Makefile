@@ -139,7 +139,8 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
 	@rc=0; \
 	run() { \
-	    n=$$1; shift; "$$@" > tests/log-$$n.txt 2>&1; r=$$?; \
+	    n=$$1; shift; \
+	    if "$$@" > tests/log-$$n.txt 2>&1; then r=0; else r=$$?; fi; \
 	    if [ "$$n" = ottotest ]; then cat tests/log-$$n.txt; else \
 	    grep -v ' ok$$' tests/log-$$n.txt || true; fi; \
 	    [ $$r = 0 ] || { rc=1; echo "*** $$n: exit status $$r;" \
