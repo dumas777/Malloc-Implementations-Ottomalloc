@@ -158,18 +158,6 @@ otto_explicit_bzero(void *p, size_t n)
 /* native */
 #elif defined(MAP_NOCORE)		/* FreeBSD, DragonFly */
 #define MAP_CONCEAL		MAP_NOCORE
-#elif defined(__linux__)
-/*
- * OTTO FIX (#3): Linux has no dump-exclusion mmap flag, but has
- * madvise(MADV_DONTDUMP).  MAP_CONCEAL is a private bit that otto_mmap()
- * strips before calling mmap(2) and turns into that madvise.
- */
-#define OTTO_CONCEAL_BY_MADVISE
-#define MAP_CONCEAL		0x40000000
-#if (MAP_CONCEAL & (MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANON | \
-    MAP_NORESERVE | MAP_FIXED_NOREPLACE))
-#error "MAP_CONCEAL collides with a real mmap flag"
-#endif
 #elif defined(__APPLE__)
 #define MAP_CONCEAL		MAP_NOCACHE	/* a hint only */
 #elif defined(__CYGWIN__)
@@ -177,11 +165,32 @@ otto_explicit_bzero(void *p, size_t n)
 #elif defined(OTTO_MAP_CONCEAL)
 #define MAP_CONCEAL		OTTO_MAP_CONCEAL
 #else
-#error "define OTTO_MAP_CONCEAL: a harmless non-zero mmap(2) flag"
+/*
+ * OTTO FIX (#3): a private bit that otto_mmap() strips before calling
+ * mmap(2), and turns into madvise(MADV_DONTDUMP) where that exists (Linux).
+ * OTTO FIX (#25): this was Linux only, so NetBSD, which has neither
+ * MAP_CONCEAL, MAP_NOCORE nor MADV_DONTDUMP, did not build; there the
+ * conceal pool is still recognised and cleared, but not kept out of core
+ * dumps.  It must not collide with a flag malloc.c passes.
+ */
+#define OTTO_CONCEAL_PRIVATE
+#define MAP_CONCEAL		0x40000000
+#if (MAP_CONCEAL & (MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANON))
+#error "MAP_CONCEAL collides with a real mmap flag"
+#endif
+#if defined(MAP_NORESERVE) && (MAP_CONCEAL & MAP_NORESERVE)
+#error "MAP_CONCEAL collides with MAP_NORESERVE"
+#endif
+#if defined(MAP_FIXED_NOREPLACE) && (MAP_CONCEAL & MAP_FIXED_NOREPLACE)
+#error "MAP_CONCEAL collides with MAP_FIXED_NOREPLACE"
+#endif
+#if defined(MAP_EXCL) && (MAP_CONCEAL & MAP_EXCL)
+#error "MAP_CONCEAL collides with MAP_EXCL"
+#endif
 #endif
 
 /*
- * mmap(2) wrapper; on Linux it also implements MAP_CONCEAL (OTTO FIX #3).
+ * mmap(2) wrapper; where needed it also implements MAP_CONCEAL (#3, #25).
  * Mappings at no particular address get a random one (option M, OTTO FIX
  * #23: otto_randmap(), below malloc.c, which it needs).
  *
@@ -204,14 +213,14 @@ otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 #if defined(PROT_MPROTECT)
 	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
 #endif
-#if defined(OTTO_CONCEAL_BY_MADVISE)
+#if defined(OTTO_CONCEAL_PRIVATE)
 	f &= ~MAP_CONCEAL;
 #endif
 	/* option M (OTTO FIX #23): a random address, else the kernel's */
 	p = addr == NULL ? otto_randmap(len, prot, f, fd, off) : MAP_FAILED;
 	if (p == MAP_FAILED)
 		p = mmap(addr, len, prot, f, fd, off);
-#if defined(OTTO_CONCEAL_BY_MADVISE)
+#if defined(OTTO_CONCEAL_PRIVATE) && defined(MADV_DONTDUMP)
 	if (p != MAP_FAILED && (flags & MAP_CONCEAL) &&
 	    madvise(p, len, MADV_DONTDUMP) != 0) {
 		munmap(p, len);
@@ -297,16 +306,17 @@ void	_malloc_init(int);
  * dprintf, a cancellation point.  A thread with a cancellation request
  * pending would end there instead of aborting: with a pool lock held,
  * and the error ignored.  These wrappers write with cancellation off.
+ * OTTO FIX (#27): and leave it off.  DragonFly acts on a pending request
+ * as soon as cancellation is enabled again, so restoring it after the
+ * first line of an error report ended the thread there.  Every caller
+ * either aborts next (wrterror) or runs during setup, where
+ * otto_init_pools() has turned cancellation off already and restores it.
  */
 static int
 otto_vdprintf(int fd, const char *fmt, va_list ap)
 {
-	int old, r;
-
-	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old);
-	r = vdprintf(fd, fmt, ap);
-	(void)pthread_setcancelstate(old, NULL);
-	return r;
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+	return vdprintf(fd, fmt, ap);
 }
 
 static int
@@ -349,6 +359,19 @@ otto_dprintf(int fd, const char *fmt, ...)
  * kernel's choice: a crowded address space never fails an allocation.
  * The range and the option are in mopts, read-only after setup.
  */
+/*
+ * OTTO FIX (#26): with only a hint (no flag that refuses to replace a
+ * mapping: NetBSD, DragonFly), only the exact address counts; anything
+ * else is unmapped and the next spot tried.  DragonFly ignores a plain
+ * hint below where it puts its own mappings and packs the mapping after
+ * the last one, so option M silently did nothing there; MAP_TRYFIXED
+ * (DragonFly, NetBSD) asks it to follow the hint wherever it is free.
+ */
+#if defined(MAP_TRYFIXED)
+#define OTTO_MAP_TRYFIXED	MAP_TRYFIXED
+#else
+#define OTTO_MAP_TRYFIXED	0
+#endif
 #define OTTO_RWIN_SHIFT		26		/* 64 MiB windows */
 #define OTTO_RWIN_USES		256		/* mappings per window */
 #define OTTO_RANDMAP_TRIES	4
@@ -528,10 +551,13 @@ otto_randmap(size_t len, int prot, int flags, int fd, off_t off)
 			a = otto_random_page(win, (wsz - len) /
 			    MALLOC_PAGESIZE + 1);
 		}
-		p = mmap((void *)a, len, prot, flags | (MAP_FIXED | __MAP_NOREPLACE),
-		    fd, off);
-		if (p != MAP_FAILED)
+		p = mmap((void *)a, len, prot, flags | (MAP_FIXED | __MAP_NOREPLACE) |
+		    OTTO_MAP_TRYFIXED, fd, off);
+		if (p == (void *)a)
 			return p;
+		/* a hint the kernel did not follow: not random (OTTO FIX #26) */
+		if (p != MAP_FAILED)
+			munmap(p, len);
 	}
 	return MAP_FAILED;
 }

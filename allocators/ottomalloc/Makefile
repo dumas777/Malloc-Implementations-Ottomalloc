@@ -99,8 +99,13 @@ tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
 # pattern, so reads of uninitialised variables misbehave reliably.  Option
 # M's search also stops at 2^46 there, so on x86_64 the kernel maps above
 # it, as 48-bit aarch64 kernels do above the normal 2^47 (OTTO FIX #23).
+# Compilers without the flag (gcc before 12, DragonFly's 8.3) still build
+# it, for the 2^46 cap; make test then says the pattern is missing.
+PATTERN_CFLAGS != echo 'int otto_probe;' | $(CC) -ftrivial-auto-var-init=pattern \
+		-x c -c -o otto_probe.o - >/dev/null 2>&1 && \
+		echo -ftrivial-auto-var-init=pattern; rm -f otto_probe.o
 tests/ottomalloc_pattern.o: $(SRCS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -ftrivial-auto-var-init=pattern \
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) $(PATTERN_CFLAGS) \
 	    -DOTTO_VA_MAX_SHIFT=46 \
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
@@ -131,10 +136,12 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/dlclose_test
 
-test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops tests/fuzz_ops_plain
+test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
 	@rc=0; \
 	./tests/ottotest || rc=1; \
-	echo "--- again, uninitialised locals filled with a pattern"; \
+	if [ -n "$(PATTERN_CFLAGS)" ]; then \
+	echo "--- again, uninitialised locals filled with a pattern"; else \
+	echo "--- again, with the 2^46 cap only: $(CC) has no -ftrivial-auto-var-init"; fi; \
 	./tests/ottotest_pattern | grep -v ' ok$$' || true; \
 	./tests/ottotest_pattern >/dev/null || rc=1; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
@@ -147,6 +154,8 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops tests/fuzz_ops_pl
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
+	$(MAKE) tests/fuzz_ops >/dev/null 2>&1 || \
+	    echo "replay: no sanitizer runtime to link tests/fuzz_ops with"; \
 	sh tests/replay.sh tests/fuzz_ops tests/fuzz_ops_plain || rc=1; \
 	exit $$rc
 
@@ -172,8 +181,9 @@ tests/fuzz_ops: tests/fuzz_ops.c tests/ottomalloc_san.o
 	$(CC) -O1 -g $(SAN) -Wall -o $@ tests/fuzz_ops.c \
 	    tests/ottomalloc_san.o $(LIBS)
 
-# Without sanitizers, for the replays where the sanitizer runtime cannot
-# run at all (FreeBSD's gcc ASan refuses a system with ASLR on).
+# Without sanitizers, for the replays where the sanitizer build cannot run
+# at all (FreeBSD's gcc ASan refuses a system with ASLR on) or cannot be
+# linked (DragonFly's gcc has no sanitizer runtime).
 tests/fuzz_ops_plain: tests/fuzz_ops.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/fuzz_ops.c ottomalloc.o $(LIBS)
 

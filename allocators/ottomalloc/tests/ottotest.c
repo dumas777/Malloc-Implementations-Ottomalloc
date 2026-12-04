@@ -337,6 +337,8 @@ t_realloc_null(void)
 #define EXACT_MAP	(MAP_FIXED | MAP_EXCL)		/* FreeBSD */
 #elif defined(MAP_FIXED_NOREPLACE)
 #define EXACT_MAP	MAP_FIXED_NOREPLACE		/* Linux 4.17 */
+#elif defined(MAP_TRYFIXED)
+#define EXACT_MAP	MAP_TRYFIXED	/* a hint, followed where free (DragonFly) */
 #else
 #define EXACT_MAP	0				/* a hint only */
 #endif

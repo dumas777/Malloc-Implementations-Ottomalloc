@@ -2,7 +2,8 @@
 # Replay fuzzer inputs that once found bugs.  File names end in
 # -<options>-j<threads>.bin, "none" meaning no options.
 # A second argument is a fuzzer built without sanitizers, used when the
-# first cannot run at all (FreeBSD's gcc ASan refuses to run with ASLR on).
+# first cannot run at all (FreeBSD's gcc ASan refuses to run with ASLR on;
+# DragonFly's gcc cannot link it, so it does not exist).
 fuzz=${1:-tests/fuzz_ops}
 rc=0
 ulimit -c 0
