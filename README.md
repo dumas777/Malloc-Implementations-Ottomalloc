@@ -21,7 +21,7 @@ make fuzz-libfuzzer CC=clang  # coverage-guided fuzzing
 make tsan CC=clang            # data races under ThreadSanitizer
 ```
 
-You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or later), and a libc with `arc4random(3)` (the BSDs, macOS, glibc 2.36 or later).  For musl based systems please see my Arc4random-OpenBSDport repo where I ported the OpenBSD arc4random functionality.  You will need to add the files in the makefile but it should work out of the box (by default system arc4random should be used).
+You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or later), and a libc with `arc4random(3)` (the BSDs, macOS, glibc 2.36 or later).  For musl based systems (and glibc before 2.36), build my Arc4random-OpenBSDport repo (arc4random-musl), a port of OpenBSD's arc4random, and point `ARC4RANDOM` at its directory: `make test ARC4RANDOM=$HOME/arc4random-musl`. Its shared library is linked, so `libottomalloc.so` still exports only `otto_*`. Without `ARC4RANDOM` the system's arc4random is used. A C library without `<sys/queue.h>` (musl) gets the few `LIST_*` macros malloc.c needs from `compat/queue/`, which the Makefile adds only then.
 
 The library is compiled for one page size, and that page size must equal the running kernel's. aarch64 kernels use 4 KiB, 16 KiB (for example Raspberry Pi 5 and Apple hardware) or 64 KiB pages. The Makefile detects the build machine's page size. When cross-compiling, pass it: `make OTTO_PAGE_SHIFT=14` (16 KiB). A mismatched build refuses to start.
 

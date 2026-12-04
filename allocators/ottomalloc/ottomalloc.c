@@ -63,9 +63,12 @@
 /* Shims for what OpenBSD's libc provides                             */
 /* ------------------------------------------------------------------ */
 
-#if defined(__GLIBC__) && \
+/* musl, old glibc: arc4random-musl's (make ARC4RANDOM=dir) */
+#if defined(OTTO_EXTERNAL_ARC4RANDOM)
+#include <arc4random.h>
+#elif defined(__GLIBC__) && \
     (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 36))
-#error "ottomalloc needs arc4random(3) from libc (glibc 2.36 or later)"
+#error "ottomalloc needs arc4random(3): glibc 2.36 or later, or make ARC4RANDOM=<arc4random-musl directory>"
 #endif
 
 /*

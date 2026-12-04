@@ -20,19 +20,34 @@ NM ?=		nm
 PREFIX ?=	/usr/local
 OTTO_PAGE_SHIFT != sh ./pageshift.sh
 OTTO_WRONG_SHIFT != sh ./pageshift.sh wrong
+# A C library without arc4random(3) (musl, glibc before 2.36): build
+# arc4random-musl (github.com/dumas777/Arc4random-OpenBSDport) and set ARC4RANDOM
+# to its directory, e.g. make test ARC4RANDOM=$$HOME/arc4random-musl.  Its
+# shared library is linked (static programs get its .a), so
+# libottomalloc.so still exports only otto_*.
+ARC4RANDOM ?=
+A4_CFLAGS !=	[ -z "$(ARC4RANDOM)" ] || \
+		echo "-I$(ARC4RANDOM)/include -DOTTO_EXTERNAL_ARC4RANDOM"
+A4_LIBS !=	[ -z "$(ARC4RANDOM)" ] || \
+		echo "-L$(ARC4RANDOM) -larc4random -Wl,-rpath,$(ARC4RANDOM)"
+# malloc.c includes <sys/queue.h>, which musl lacks: then compat/queue has
+# the LIST_* macros it uses.
+QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
+		    > /dev/null 2>&1 || echo -Icompat/queue
 # malloc.c type-puns pointers (*(uintptr_t *)&p), hence no strict aliasing.
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
-		-Icompat $(HARDEN_CFLAGS)
+		-Icompat $(QUEUE_CFLAGS) $(A4_CFLAGS) $(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
 HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
 		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 HARDEN_ON !=	[ -n "$(HARDEN_CFLAGS)" ] && echo 1 || echo 0
 HARDEN_LDFLAGS = -Wl,-z,relro -Wl,-z,now
-LIBS =		-lpthread
+LIBS =		-lpthread $(A4_LIBS)
 
 SRCS =		ottomalloc.c openbsd/malloc.c compat/thread_private.h \
+		compat/queue/sys/queue.h \
 		compat/tib.h compat/sys/sysctl.h ottomalloc.h
 
 all: libottomalloc.a libottomalloc.so
