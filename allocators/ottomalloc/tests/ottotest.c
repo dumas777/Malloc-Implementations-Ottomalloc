@@ -20,6 +20,8 @@
 #include <sys/syscall.h>
 #endif
 #include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -2296,6 +2298,7 @@ run_one(const char *self, const struct test *t)
 	if (pid < 0)
 		return 0;
 	if (pid == 0) {
+		(void)setpgid(0, 0);	/* its own group: see below */
 		dup2(pfd[1], STDERR_FILENO);
 		close(pfd[0]);
 		close(pfd[1]);
@@ -2305,12 +2308,50 @@ run_one(const char *self, const struct test *t)
 		_exit(127);
 	}
 	close(pfd[1]);
-	while (len < sizeof(out) - 1 &&
-	    (n = read(pfd[0], out + len, sizeof(out) - 1 - len)) > 0)
-		len += (size_t)n;
+	(void)setpgid(pid, pid);
+	/*
+	 * Read until EOF, reaping the test as it goes.  A process the test
+	 * left behind keeps the pipe open (obsdmalloc on NetBSD: a fork child
+	 * stuck on the dynamic linker's lock with every signal blocked, so
+	 * its alarm() never fired, hung make test for 71 minutes).  So once
+	 * the test has ended, or the deadline has passed (its own alarm() did
+	 * not end it), the whole group is killed.
+	 */
+	{
+		struct pollfd pf;
+		time_t start = time(NULL);
+		int reaped = 0, killed = 0;
+		char junk[512];
+
+		pf.fd = pfd[0];
+		pf.events = POLLIN;
+		for (;;) {
+			if (poll(&pf, 1, 1000) > 0) {
+				if (len < sizeof(out) - 1)
+					n = read(pfd[0], out + len,
+					    sizeof(out) - 1 - len);
+				else
+					n = read(pfd[0], junk, sizeof(junk));
+				if (n <= 0)
+					break;		/* EOF */
+				if (len < sizeof(out) - 1)
+					len += (size_t)n;
+			}
+			if (!reaped && waitpid(pid, &status, WNOHANG) == pid)
+				reaped = 1;
+			if (!killed && (reaped ||
+			    time(NULL) - start > 30 + TIMEOUT_SECS)) {
+				killed = 1;
+				if (kill(-pid, SIGKILL) == 0 && reaped)
+					printf("%-24s note: killed processes "
+					    "it left behind\n", t->name);
+			}
+		}
+		if (!reaped)
+			waitpid(pid, &status, 0);
+	}
 	out[len] = '\0';
 	close(pfd[0]);
-	waitpid(pid, &status, 0);
 
 	switch (t->expect) {
 	case E_OK:

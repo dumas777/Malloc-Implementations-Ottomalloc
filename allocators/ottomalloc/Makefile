@@ -138,15 +138,20 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 
 test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
 	@rc=0; \
-	./tests/ottotest || rc=1; \
+	run() { \
+	    n=$$1; shift; "$$@" > tests/log-$$n.txt 2>&1; r=$$?; \
+	    if [ "$$n" = ottotest ]; then cat tests/log-$$n.txt; else \
+	    grep -v ' ok$$' tests/log-$$n.txt || true; fi; \
+	    [ $$r = 0 ] || { rc=1; echo "*** $$n: exit status $$r;" \
+	        "full output in tests/log-$$n.txt"; }; \
+	}; \
+	run ottotest ./tests/ottotest; \
 	if [ -n "$(PATTERN_CFLAGS)" ]; then \
 	echo "--- again, uninitialised locals filled with a pattern"; else \
 	echo "--- again, with the 2^46 cap only: $(CC) has no -ftrivial-auto-var-init"; fi; \
-	./tests/ottotest_pattern | grep -v ' ok$$' || true; \
-	./tests/ottotest_pattern >/dev/null || rc=1; \
+	run pattern ./tests/ottotest_pattern; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
-	./tests/ottotest_hintonly | grep -v ' ok$$' || true; \
-	./tests/ottotest_hintonly >/dev/null || rc=1; \
+	run hintonly ./tests/ottotest_hintonly; \
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
@@ -219,7 +224,7 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:
