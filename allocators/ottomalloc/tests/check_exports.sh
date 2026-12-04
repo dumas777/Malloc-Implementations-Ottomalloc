@@ -1,28 +1,43 @@
 #!/bin/sh
 # The shared library must export the otto_* API and nothing else: in
 # particular not malloc/free, so it never replaces the system allocator.
+# POSIX utilities first: some systems' defaults are older (Solaris'
+# /usr/bin/grep has no -e).  A tool the caller named (NM) keeps the one it
+# meant.
+[ -n "$NM" ] && NM=$(command -v "$NM" 2>/dev/null || echo "$NM")
+p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 lib=${1:-libottomalloc.so}
+NM=${NM:-nm}
+name=${2:-check_exports}
 
 expected="otto_aligned_alloc otto_calloc otto_calloc_conceal otto_free
 otto_freezero otto_getsize otto_malloc otto_malloc_conceal
 otto_malloc_options otto_malloc_usable_size otto_posix_memalign
 otto_realloc otto_recallocarray"
 
-# defined, global symbols in the dynamic symbol table (text or data), less
-# what linkers define (the __bss_*__ and __end__ markers: GNU ld on NetBSD
-# aarch64, ARM)
-actual=$(${NM:-nm} -D --defined-only "$lib" 2>/dev/null | awk '$2 ~ /^[A-Z]$/ && $2 != "U" { print $3 }' |
-    grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' -e '^__bss_start$' \
+# Defined, global symbols in the dynamic symbol table (text or data), in
+# nm's POSIX format ("name type value size"), which every nm prints the
+# same way (GNU, LLVM, BSD, Solaris).  Leave out what linkers define
+# (Solaris ld: _DYNAMIC, _etext and the table symbols; GNU ld on NetBSD
+# aarch64 and ARM: the __bss_*__ and __end__ markers).  [[:upper:]], not
+# [A-Z]: in some locales (Solaris') that range also matches lowercase
+# letters, the weak undefined "w" and "v".  Same as obsdmalloc's.
+actual=$($NM -P -g -D "$lib" 2>/dev/null |
+    awk 'NF >= 2 && $2 ~ /^[[:upper:]]$/ && $2 != "U" { print $1 }' |
+    sed 's/@.*//' |
+    grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' \
+        -e '^__bss_start$' -e '^_etext$' -e '^_DYNAMIC$' \
+        -e '^_GLOBAL_OFFSET_TABLE_$' -e '^_PROCEDURE_LINKAGE_TABLE_$' \
         -e '^__bss_start__$' -e '^__bss_end__$' -e '^_bss_end__$' \
         -e '^__end__$' |
-    sort | tr '\n' ' ')
+    sort -u | tr '\n' ' ')
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ')
 
 if [ "$actual" = "$want" ]; then
-	printf '%-24s ok\n' check_exports
+	printf '%-24s ok\n' "$name"
 	exit 0
 fi
-printf '%-24s FAIL\n' check_exports
+printf '%-24s FAIL\n' "$name"
 echo "    expected: $want"
 echo "    actual:   $actual"
 exit 1

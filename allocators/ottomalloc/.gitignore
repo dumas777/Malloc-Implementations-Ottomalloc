@@ -23,3 +23,7 @@ crash-*
 /tests/static_test
 /otto_probe_static.out
 /tests/log-*.txt
+/otto_ldprobe.o
+/otto_ldprobe.out
+/otto_exports.map
+/otto_ldprobe.map

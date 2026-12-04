@@ -110,6 +110,15 @@
 #define __dead			__attribute__((__noreturn__))
 #endif
 
+/*
+ * <sys/types.h> on OpenBSD, the other BSDs and Linux; Solaris has no
+ * u_int32_t (it has u_char, u_short and u_int, which malloc.c also uses).
+ * A macro, not a typedef: no header can tell whether the type exists, and
+ * all system headers are included above, so it renames nothing of theirs.
+ * (OTTO FIX #30)
+ */
+#define u_int32_t		uint32_t
+
 /* Symbol-binding macros of OpenBSD's libc; meaningless here. */
 #define DEF_STRONG(x)
 #define DEF_WEAK(x)

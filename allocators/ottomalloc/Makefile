@@ -43,8 +43,35 @@ OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
 		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 HARDEN_ON !=	[ -n "$(HARDEN_CFLAGS)" ] && echo 1 || echo 0
-HARDEN_LDFLAGS = -Wl,-z,relro -Wl,-z,now
-LIBS =		-lpthread $(A4_LIBS)
+# ... and the linker's: read-only relocations, bound at load time.  Each
+# only where this linker accepts it (Solaris ld has no -z relro).
+HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
+		    echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f -x c \
+		    -o otto_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
+		done; rm -f otto_ldprobe.out
+# Where the stack protector links only when the flag is also given at link
+# time (Solaris: __stack_chk_fail is in libssp, which gcc and clang then
+# add), every link that takes the library's objects gets it too.  Programs
+# that link libottomalloc.a there must do the same.  (OTTO FIX #32, with
+# the probe of HARDEN_LDFLAGS above.)
+OTTO_SSP_PROG =	printf 'int f(char *);\nint g(void) { char b[64]; return f(b); }\nint f(char *p) { return p[0]; }\nint main(void) { return g(); }\n'
+HARDEN_LINK !=	case "$(HARDEN_CFLAGS)" in *-fstack-protector-strong*) \
+		    $(OTTO_SSP_PROG) | $(CC) -fstack-protector-strong -x c -c - \
+		    -o otto_ldprobe.o >/dev/null 2>&1; \
+		    $(CC) otto_ldprobe.o -o otto_ldprobe.out >/dev/null 2>&1 || \
+		    echo -fstack-protector-strong; \
+		    rm -f otto_ldprobe.o otto_ldprobe.out;; esac
+LIBS =		-lpthread $(A4_LIBS) $(HARDEN_LINK)
+# The shared library's version script (otto_exports.map, below): GNU ld
+# and lld take it as is, Solaris ld only with -z gnu-version-script-compat.
+# Where neither works, the exports rest on visibility alone.
+OTTO_EXPORT_LDFLAGS != echo '{ global: otto_x; local: *; };' > otto_ldprobe.map; \
+		for f in '' -Wl,-z,gnu-version-script-compat; do \
+		    echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f \
+		    -Wl,--version-script=otto_ldprobe.map -x c \
+		    -o otto_ldprobe.out - >/dev/null 2>&1 && \
+		    { echo "$$f -Wl,--version-script=otto_exports.map"; break; }; \
+		done; rm -f otto_ldprobe.map otto_ldprobe.out
 
 SRCS =		ottomalloc.c openbsd/malloc.c compat/thread_private.h \
 		compat/queue/sys/queue.h \
@@ -60,9 +87,23 @@ libottomalloc.a: ottomalloc.o
 	rm -f $@
 	$(AR) rcs $@ ottomalloc.o
 
-libottomalloc.so: ottomalloc.o
-	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) -shared -o $@ ottomalloc.o \
-	    $(LIBS)
+libottomalloc.so: ottomalloc.o otto_exports.map
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
+	    -shared -o $@ ottomalloc.o $(LIBS)
+
+# The library's exports, enforced by the linker as well as by visibility
+# (OTTO FIX #31): a toolchain can link objects of its own into every
+# shared library, and their symbols are exported (clang on Solaris adds
+# values-Xa.o and values-xpg6.o: __xpg4, __xpg6, _lib_version, which pick
+# libc's standards mode).  tests/check_exports.sh holds the same list.
+OTTO_API =	otto_aligned_alloc otto_calloc otto_calloc_conceal otto_free \
+		otto_freezero otto_getsize otto_malloc otto_malloc_conceal \
+		otto_malloc_options otto_malloc_usable_size otto_posix_memalign \
+		otto_realloc otto_recallocarray
+otto_exports.map: Makefile
+	{ echo '{'; echo '  global:'; \
+	  for s in $(OTTO_API); do echo "    $$s;"; done; \
+	  echo '  local: *;'; echo '};'; } > $@
 
 install: all
 	install -d -m 755 $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
@@ -147,11 +188,21 @@ tests/dlclose_test: tests/dlclose_test.c
 tests/suid: tests/suid.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/suid.c ottomalloc.o $(LIBS)
 
+# Linked as libottomalloc.so is, plus an object that exports a symbol of
+# its own, as a toolchain's start-up objects can: check_exports must not
+# see it.
+tests/libotto_leak.so: ottomalloc.o otto_exports.map
+	echo 'int otto_export_leak = 1;' | $(CC) $(CFLAGS) -fPIC -x c -c - \
+	    -o tests/export_leak.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
+	    -shared -o $@ ottomalloc.o tests/export_leak.o $(LIBS)
+
 TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
 		tests/conf_test tests/pagesize_test tests/dlclose_test
 
-test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
+test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
+	    tests/libotto_leak.so
 	@rc=0; \
 	run() { \
 	    n=$$1; shift; \
@@ -172,6 +223,8 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libottomalloc.so || rc=1; \
+	NM="$(NM)" sh tests/check_exports.sh tests/libotto_leak.so \
+	    check_exports_leak || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
@@ -255,7 +308,8 @@ clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
-	    otto_probe_static.out \
+	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out \
+	    otto_exports.map otto_ldprobe.map tests/libotto_leak.so \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:
