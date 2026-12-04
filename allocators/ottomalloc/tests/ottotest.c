@@ -1857,8 +1857,12 @@ t_randmap_option(void)
 /*
  * Option M's range must hold neither this thread's stack (its growth
  * space below it) nor the space the system keeps for the data segment,
- * where that is finite (FreeBSD: 32 GB).  FreeBSD maps from the bottom
- * up, just above that space; FreeBSD 15 also places the main stack low.
+ * from the break up by the data size limit: the hard one where finite
+ * (a program may raise its soft one to it; FreeBSD: 32 GB), else 4 GiB
+ * (#29).  NetBSD aarch64 puts programs at 8 GiB, inside a range from
+ * 4 GiB up.  The break is read before the first allocation sets up the
+ * library: the system malloc may move it later.  FreeBSD maps from the
+ * bottom up, just above that space; FreeBSD 15 also places the main stack low.
  * Where the kernel maps above the highest address tried (48-bit aarch64,
  * near 2^48; the pattern build lowers the cap so that x86_64 has it too),
  * there must still be a range.
@@ -1867,9 +1871,14 @@ static void
 t_randmap_range(void)
 {
 	extern char end;
-	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end;
+	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end, d1 = 0;
+	uintptr_t cap = (uintptr_t)1 << 40;
 	struct rlimit rl;
 
+#if !(defined(__FreeBSD__) && (defined(__aarch64__) || defined(__riscv)))
+	d0 = (uintptr_t)sbrk(0);	/* the break: Linux puts it past end */
+	d1 = d0 + ((uintptr_t)4 << 30);	/* no finite limit: 4 GiB */
+#endif
 	otto_free(otto_malloc(1));
 	otto_test_randmap_range(r);
 #if !defined(OTTO_TEST_HINT_ONLY)
@@ -1883,10 +1892,19 @@ t_randmap_range(void)
 		    (unsigned long)r[0], (unsigned long)r[1],
 		    (unsigned long)here);
 	CHECK(!(r[0] <= here && here < r[1]));
-	if (getrlimit(RLIMIT_DATA, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
-	    rl.rlim_cur < ((uintptr_t)1 << 40)) {
-		uintptr_t d1 = d0 + (uintptr_t)rl.rlim_cur;
-
+	/* the hard limit, as a program may raise its soft one */
+	if (getrlimit(RLIMIT_DATA, &rl) == 0) {
+		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
+			d1 = d0 + (uintptr_t)rl.rlim_max;
+		else if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < cap)
+			d1 = d0 + (uintptr_t)rl.rlim_cur;
+	}
+	if (d1 != 0) {
+		if (!(r[1] <= d0 || r[0] >= d1))
+			fprintf(stderr, "range %#lx..%#lx overlaps the data "
+			    "segment's space %#lx..%#lx\n", (unsigned long)r[0],
+			    (unsigned long)r[1], (unsigned long)d0,
+			    (unsigned long)d1);
 		CHECK(r[1] <= d0 || r[0] >= d1);
 	}
 }

@@ -8,9 +8,13 @@ otto_freezero otto_getsize otto_malloc otto_malloc_conceal
 otto_malloc_options otto_malloc_usable_size otto_posix_memalign
 otto_realloc otto_recallocarray"
 
-# defined, global symbols in the dynamic symbol table (text or data)
+# defined, global symbols in the dynamic symbol table (text or data), less
+# what linkers define (the __bss_*__ and __end__ markers: GNU ld on NetBSD
+# aarch64, ARM)
 actual=$(${NM:-nm} -D --defined-only "$lib" 2>/dev/null | awk '$2 ~ /^[A-Z]$/ && $2 != "U" { print $3 }' |
-    grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' -e '^__bss_start$' |
+    grep -v -e '^_init$' -e '^_fini$' -e '^_edata$' -e '^_end$' -e '^__bss_start$' \
+        -e '^__bss_start__$' -e '^__bss_end__$' -e '^_bss_end__$' \
+        -e '^__end__$' |
     sort | tr '\n' ' ')
 want=$(echo $expected | tr ' ' '\n' | sort | tr '\n' ' ')
 
