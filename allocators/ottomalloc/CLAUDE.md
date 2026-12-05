@@ -10,7 +10,7 @@
 - The fork (github.com/dumas777/Malloc-Implementations-Ottomalloc, formerly Malloc-Implementations-OpenBSD-) contains only this allocator. The 2010 port with 13 security fixes is tagged `ottomalloc-2010-fixed`; its review is `allocators/ottomalloc/SECURITY_REVIEW.md` at that tag (`git show ottomalloc-2010-fixed:allocators/ottomalloc/SECURITY_REVIEW.md`).
 
 ## Requirements (from the owner)
-- Must build and work on **x86_64 and aarch64**. Other OpenBSD architectures are a stretch goal. FreeBSD 15.1 amd64 is the main target, and Linux (glibc 2.36 or later) must keep working. Cygwin is nice to have. Native Windows is out of scope.
+- Must build and work on **x86_64 and aarch64**. Other OpenBSD architectures are a stretch goal. FreeBSD 15.1 amd64 is the main target, and Linux (glibc 2.36 or later) must keep working. Windows is out of scope (the owner's decision, 2026-12-04).
 - The code must stay portable. Any architecture-specific optimisation must also be done for aarch64.
 - Use **test-driven development**: write or extend tests in `tests/` first, see them fail, then implement. Check new tests by mutation (break the code on purpose and confirm the test fails).
 - Fix upstream bugs in this repo, marked `OTTO FIX (#n)`, each with a test.

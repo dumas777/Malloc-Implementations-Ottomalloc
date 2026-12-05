@@ -46,8 +46,8 @@ tests/ottotest.c.
     It now aborts with "bogus pointer".
 
 #14 Growing a large block in place maps the pages after it with an
-    address that, without a flag refusing to replace a mapping (NetBSD,
-    Cygwin), is only a hint.  When something was already mapped there
+    address that, without a flag refusing to replace a mapping
+    (NetBSD), is only a hint.  When something was already mapped there
     the kernel put the pages elsewhere and they were never unmapped:
     address space leaked on every such realloc.  They are now unmapped.
 

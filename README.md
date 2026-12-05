@@ -5,7 +5,7 @@ The current OpenBSD `malloc(3)` (Otto Moerbeek's allocator), packaged as a libra
 - Source: [`allocators/ottomalloc`](allocators/ottomalloc). Upstream `lib/libc/stdlib/malloc.c` is in `openbsd/malloc.c`, with bug fixes marked `OTTO FIX (#n)`. The same fixes are in [`openbsd/patches/ottomalloc-fixes.patch`](allocators/ottomalloc/openbsd/patches/ottomalloc-fixes.patch) against the pristine upstream file. All porting code is in `ottomalloc.c` and `compat/`.
 - Security: [`SECURITY_REVIEW.md`](allocators/ottomalloc/SECURITY_REVIEW.md) lists the findings and fixes, and describes how the code was tested.
 - API: [`ottomalloc.h`](allocators/ottomalloc/ottomalloc.h).
-- Targets: FreeBSD and Linux on x86_64 and aarch64. Other OpenBSD architectures, macOS, NetBSD and Cygwin are best-effort.
+- Targets: FreeBSD and Linux on x86_64 and aarch64. Other OpenBSD architectures, macOS and NetBSD are best-effort.
 
 ## Build
 

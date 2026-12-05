@@ -468,7 +468,7 @@ vm_size(void)
 /*
  * OTTO FIX (#14), from obsdmalloc (OBM 1): growing a large block in place
  * maps the pages after it.  Without a flag that refuses to replace a
- * mapping (NetBSD, Cygwin, and tests/ottotest_hintonly), the address is
+ * mapping (NetBSD, and tests/ottotest_hintonly), the address is
  * only a hint, and when something is already mapped there the kernel puts
  * the pages elsewhere.  Those pages leaked, on every such realloc.  Run
  * with the page cache off ('<<<<<<<'), so freed blocks are really unmapped.

@@ -170,7 +170,7 @@ tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_pattern.o \
 	    $(LIBS)
 
-# As if the kernel could not refuse to replace a mapping (NetBSD, Cygwin):
+# As if the kernel could not refuse to replace a mapping (NetBSD):
 # growing a block in place has only an address hint.
 tests/ottomalloc_hintonly.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_NO_NOREPLACE \

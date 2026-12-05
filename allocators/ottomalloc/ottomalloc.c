@@ -28,7 +28,7 @@
  * "make test".
  */
 
-#if defined(__linux__) || defined(__CYGWIN__)
+#if defined(__linux__)
 #define _GNU_SOURCE		/* MAP_FIXED_NOREPLACE, explicit_bzero ... */
 #endif
 
@@ -81,8 +81,6 @@
 #ifndef OTTO_PAGE_SHIFT
 #if defined(__APPLE__) && defined(__aarch64__)
 #define OTTO_PAGE_SHIFT		14
-#elif defined(__CYGWIN__)
-#define OTTO_PAGE_SHIFT		16	/* Windows allocation granularity */
 #elif defined(__sparc64__) || defined(__sparc__) || defined(__alpha__)
 #define OTTO_PAGE_SHIFT		13
 #elif defined(__powerpc64__) && defined(__linux__)
@@ -133,7 +131,7 @@ static int	otto_seal_off;		/* OTTO FIX (#24) */
 static const char *
 otto_progname(void)
 {
-#if defined(__linux__) || defined(__CYGWIN__)
+#if defined(__linux__)
 	return program_invocation_short_name;
 #else
 	return getprogname();
@@ -172,8 +170,6 @@ otto_explicit_bzero(void *p, size_t n)
 #define MAP_CONCEAL		MAP_NOCORE
 #elif defined(__APPLE__)
 #define MAP_CONCEAL		MAP_NOCACHE	/* a hint only */
-#elif defined(__CYGWIN__)
-#define MAP_CONCEAL		MAP_NORESERVE
 #elif defined(OTTO_MAP_CONCEAL)
 #define MAP_CONCEAL		OTTO_MAP_CONCEAL
 #else
