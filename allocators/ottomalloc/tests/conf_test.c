@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,20 +25,42 @@
 static int failures;
 static const char *self;
 static const char FIFO[] = "";	/* marker: make the file a FIFO */
+static const char LOOP[] = "";	/* marker: a symbolic link to itself */
+#define PERM_NONE	((mode_t)-1)	/* perm: mode 0 */
+
+/*
+ * What the library says when the file is there but cannot be read: only
+ * then (a missing file is the normal case, and says nothing).
+ */
+#define WARNING	"its options are not in effect"
 
 /*
  * Write conf (NULL: no file) with permissions perm (0: 0644), then
- * see whether 'X' took effect.
+ * see whether 'X' took effect, and whether the child warned.
  */
 static void
 check_perm(const char *name, const char *conf, int expect_abort,
     const char *mode, mode_t perm)
 {
-	int status, aborted;
+	int status, aborted, warned, expect_warn, fds[2];
+	char err[4096];
+	size_t len = 0;
+	ssize_t n;
 	pid_t pid;
 
 	unlink(OTTO_MALLOC_CONF);
-	if (conf == FIFO) {
+	expect_warn = conf == LOOP || perm == PERM_NONE;
+	if (conf == LOOP) {
+		/* a link to itself: open() fails with ELOOP, even for root */
+		const char *base = strrchr(OTTO_MALLOC_CONF, '/');
+
+		base = base != NULL ? base + 1 : OTTO_MALLOC_CONF;
+		if (symlink(base, OTTO_MALLOC_CONF) != 0) {
+			perror("symlink");
+			failures++;
+			return;
+		}
+	} else if (conf == FIFO) {
 		if (mkfifo(OTTO_MALLOC_CONF, 0600) != 0) {
 			perror("mkfifo");
 			failures++;
@@ -54,22 +77,48 @@ check_perm(const char *name, const char *conf, int expect_abort,
 		fputs(conf, f);
 		fclose(f);
 		/* the umask must not decide: group-writable is ignored */
-		if (chmod(OTTO_MALLOC_CONF, perm != 0 ? perm : 0644) != 0) {
+		if (chmod(OTTO_MALLOC_CONF, perm == PERM_NONE ? 0 :
+		    perm != 0 ? perm : 0644) != 0) {
 			perror("chmod");
 			failures++;
 			return;
 		}
+		if (perm == PERM_NONE && access(OTTO_MALLOC_CONF, R_OK) == 0) {
+			/* root (or a user namespace's) reads it all the same */
+			printf("%-24s skipped (file readable at mode 0)\n", name);
+			return;
+		}
+	}
+	if (pipe(fds) != 0) {
+		perror("pipe");
+		failures++;
+		return;
 	}
 	pid = fork();
 	if (pid == 0) {
 		alarm(5);		/* a hang at startup fails the test */
+		close(fds[0]);
+		dup2(fds[1], STDERR_FILENO);
 		execl(self, self, mode, (char *)NULL);
 		_exit(127);
 	}
+	close(fds[1]);
+	while ((n = read(fds[0], err + len, sizeof(err) - 1 - len)) > 0 ||
+	    (n < 0 && errno == EINTR))
+		if (n > 0)
+			len += (size_t)n;
+	close(fds[0]);
+	err[len] = '\0';
 	waitpid(pid, &status, 0);
 	aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-	if (aborted == expect_abort && (aborted || (WIFEXITED(status) &&
-	    WEXITSTATUS(status) == 0)))
+	/* warned exactly when the file is there but cannot be read */
+	warned = strstr(err, WARNING) != NULL;
+	if (warned != expect_warn) {
+		printf("%-24s FAIL\n    %s warning; stderr: %s\n", name,
+		    warned ? "unexpected" : "no", err);
+		failures++;
+	} else if (aborted == expect_abort && (aborted ||
+	    (WIFEXITED(status) && WEXITSTATUS(status) == 0)))
 		printf("%-24s ok\n", name);
 	else {
 		printf("%-24s FAIL\n", name);
@@ -139,6 +188,14 @@ main(int argc, char *argv[])
 	check_perm("conf_writable_ignored", "X\n", 0, "child", 0666);
 	check_perm("conf_group_writable_ignored", "X\n", 0, "child", 0620);
 	check_perm("conf_read_only_used", "X\n", 1, "child", 0444);
+	/*
+	 * A file that is there but cannot be read (a confined SELinux domain,
+	 * a mode that leaves the user out) is left out with a warning: never
+	 * silently, as if there were no file.  The owner's choice, 2026-12-05
+	 * (from obsdmalloc).
+	 */
+	check_perm("conf_unreadable_warns", "X\n", 0, "child", PERM_NONE);
+	check_perm("conf_loop_warns", LOOP, 0, "child", 0);
 	/* nothing at load time: the file appears before the first malloc */
 	check_mode("conf_read_at_first_use", NULL, 1, "child-late");
 	unlink(OTTO_MALLOC_CONF);

@@ -1726,6 +1726,38 @@ t_cancel_during_setup(void)
 }
 
 /*
+ * OTTO FIX (#33): an options file that is there but cannot be read
+ * warns (tests/conf_test.c), but a missing one is the normal case and
+ * says nothing, also when a directory on its path is a file (ENOTDIR).
+ * The test objects read /dev/null/ottomalloc.conf, which is just that:
+ * setting the pools up must write nothing on stderr.
+ */
+static void
+t_conf_notdir_silent(void)
+{
+	char buf[512];
+	int fd[2], saved;
+	ssize_t n;
+
+	CHECK(otto_test_pool_count() == 0);	/* the first allocation */
+	CHECK(pipe(fd) == 0);
+	saved = dup(STDERR_FILENO);
+	CHECK(saved >= 0 && dup2(fd[1], STDERR_FILENO) == STDERR_FILENO);
+	otto_free(otto_malloc(32));
+	CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+	close(saved);
+	close(fd[1]);
+	CHECK(otto_test_pool_count() > 0);
+	n = read(fd[0], buf, sizeof(buf) - 1);
+	close(fd[0]);
+	if (n > 0) {
+		buf[n] = '\0';
+		fprintf(stderr, "unexpected output from setup: %s", buf);
+	}
+	CHECK(n == 0);
+}
+
+/*
  * OTTO FIX (#19), from obsdmalloc (OBM 5): each pool keeps a batch of up
  * to 31 unused random bytes in its descriptor, which fork copies, so every
  * child started out making its parent's next choices (chunk slots,
@@ -2301,6 +2333,7 @@ static const struct test tests[] = {
 	{ "cancel_during_error", t_cancel_during_error, NULL,	E_ABORT,
 	    "double free" },
 	{ "cancel_during_setup", t_cancel_during_setup, NULL,	E_OK, NULL },
+	{ "conf_notdir_silent",	t_conf_notdir_silent,	NULL,	E_OK, NULL },
 };
 #define NTESTS	(sizeof(tests) / sizeof(tests[0]))
 

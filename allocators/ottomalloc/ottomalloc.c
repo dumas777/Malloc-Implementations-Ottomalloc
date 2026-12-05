@@ -830,6 +830,22 @@ otto_tib_get(void)
 #endif
 
 /*
+ * OTTO FIX (#33): a file that is there but cannot be opened or read (a
+ * confined SELinux domain without read access to it, a mode that leaves
+ * the user out) is left out with a warning on stderr: its options, often
+ * security options, must not vanish without a word.  A missing file
+ * (ENOENT, or ENOTDIR from a path component) is the normal case and says
+ * nothing.  The owner's choice, 2026-12-05; from obsdmalloc.
+ */
+static void
+otto_conf_unreadable(int err)
+{
+	otto_dprintf(STDERR_FILENO, "%s: cannot read %s (error %d); its "
+	    "options are not in effect\n", otto_progname(), OTTO_MALLOC_CONF,
+	    err);
+}
+
+/*
  * sysctl(vm.malloc_conf) replacement: the first line of OTTO_MALLOC_CONF,
  * truncated to fit.  Returns 0 on success, -1 if there is no such file.
  */
@@ -849,8 +865,11 @@ otto_read_conf(char *buf, size_t *lenp)
 	 */
 	fd = open(OTTO_MALLOC_CONF, O_RDONLY | O_CLOEXEC | O_NONBLOCK |
 	    O_NOCTTY);
-	if (fd < 0)
+	if (fd < 0) {
+		if (errno != ENOENT && errno != ENOTDIR)
+			otto_conf_unreadable(errno);
 		return -1;
+	}
 	/*
 	 * OTTO FIX (#20): ... and only one owned by root or by this
 	 * program's effective user, not writable by group or others:
@@ -866,6 +885,8 @@ otto_read_conf(char *buf, size_t *lenp)
 	do
 		n = read(fd, buf, *lenp - 1);
 	while (n < 0 && errno == EINTR);
+	if (n < 0)
+		otto_conf_unreadable(errno);
 	close(fd);
 	if (n < 0)
 		return -1;

@@ -58,6 +58,8 @@ Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take e
 
 The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is silently ignored, because anyone who could write it could weaken every program, set-user-ID ones included.
 
+Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/ottomalloc.conf (error N); its options are not in effect` and runs without them. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/ottomalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
+
 ## Acknowledgements
 
 Special thanks to:
