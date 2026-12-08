@@ -84,7 +84,7 @@ tests/ottotest.c.
     omalloc_init() calls otto_randmap_setup() once the canary key is
     set.  The placement itself is in ottomalloc.c's otto_mmap().
 
-(#3, #4, #8, #11, #19, #20, #21, #22 and #24 are in ottomalloc.c /
+(#3, #4, #8, #11, #19, #20, #21, #22, #24 and #34 are in ottomalloc.c /
 compat/, not in malloc.c; #15 and #23 are in both.)
 
 --- a/malloc.c

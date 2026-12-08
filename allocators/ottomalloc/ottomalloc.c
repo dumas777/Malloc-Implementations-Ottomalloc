@@ -368,6 +368,33 @@ otto_dprintf(int fd, const char *fmt, ...)
 #define dprintf			otto_dprintf
 #define vdprintf		otto_vdprintf
 
+/*
+ * OTTO FIX (#34): OpenBSD's arc4random_uniform() returns 0 for any bound
+ * below 2, and malloc.c relies on it: _malloc_init()'s placement bound
+ * for the pool descriptors is 0 when they fill their pages exactly.
+ * NetBSD's libc divides by the bound and dies of SIGFPE on 0, so keep
+ * OpenBSD's contract here.  From obsdmalloc's OBM FIX #13.
+ *
+ * arc4random_uniform(), as malloc.c calls it.  The test objects can swap
+ * in another implementation (otto_test_set_uniform) to stand in for a
+ * libc that behaves differently.
+ */
+#ifdef OTTO_TEST_HOOKS
+static uint32_t (*otto_uniform_impl)(uint32_t) = arc4random_uniform;
+#define OTTO_UNIFORM(b)		otto_uniform_impl(b)
+#else
+#define OTTO_UNIFORM(b)		arc4random_uniform(b)
+#endif
+
+static inline uint32_t
+otto_arc4random_uniform(uint32_t upper_bound)
+{
+	if (upper_bound < 2)
+		return 0;
+	return OTTO_UNIFORM(upper_bound);
+}
+#define arc4random_uniform	otto_arc4random_uniform
+
 /* ------------------------------------------------------------------ */
 
 #include "openbsd/malloc.c"
@@ -1355,6 +1382,22 @@ otto_getsize(void *p)
  */
 int	otto_test_pool_count(void);
 void	otto_test_set_pool_index(int, int);
+
+/* arc4random_uniform() as malloc.c sees it, and its stand-in. */
+uint32_t otto_test_uniform(uint32_t);
+void	otto_test_set_uniform(uint32_t (*)(uint32_t));
+
+uint32_t
+otto_test_uniform(uint32_t upper_bound)
+{
+	return arc4random_uniform(upper_bound);
+}
+
+void
+otto_test_set_uniform(uint32_t (*f)(uint32_t))
+{
+	otto_uniform_impl = f;
+}
 
 /* The number of pools, 0 before they exist. */
 int

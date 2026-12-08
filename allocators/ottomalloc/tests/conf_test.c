@@ -24,6 +24,7 @@
 
 static int failures;
 static const char *self;
+static const char *child_env;	/* OTTO_MALLOC_OPTIONS for the child */
 static const char FIFO[] = "";	/* marker: make the file a FIFO */
 static const char LOOP[] = "";	/* marker: a symbolic link to itself */
 #define PERM_NONE	((mode_t)-1)	/* perm: mode 0 */
@@ -99,6 +100,8 @@ check_perm(const char *name, const char *conf, int expect_abort,
 		alarm(5);		/* a hang at startup fails the test */
 		close(fds[0]);
 		dup2(fds[1], STDERR_FILENO);
+		if (child_env != NULL)
+			setenv("OTTO_MALLOC_OPTIONS", child_env, 1);
 		execl(self, self, mode, (char *)NULL);
 		_exit(127);
 	}
@@ -198,6 +201,17 @@ main(int argc, char *argv[])
 	check_perm("conf_loop_warns", LOOP, 0, "child", 0);
 	/* nothing at load time: the file appears before the first malloc */
 	check_mode("conf_read_at_first_use", NULL, 1, "child-late");
+	/*
+	 * The sources apply in order (file, then OTTO_MALLOC_OPTIONS, then
+	 * otto_malloc_options), each letter overriding the earlier ones: a
+	 * user may undo what the administrator's file turned on, and the
+	 * other way round.  From obsdmalloc.
+	 */
+	child_env = "x";
+	check("conf_then_env_undo", "X\n", 0);
+	child_env = "X";
+	check("conf_then_env_redo", "x\n", 1);
+	child_env = NULL;
 	unlink(OTTO_MALLOC_CONF);
 	return failures != 0;
 }

@@ -184,8 +184,9 @@ tests/ottotest_hintonly: tests/ottotest.c tests/ottomalloc_hintonly.o
 tests/dlclose_test: tests/dlclose_test.c
 	$(CC) $(CFLAGS) -Wall -o $@ tests/dlclose_test.c
 
-# manual (needs root): see tests/suid.c
-tests/suid: tests/suid.c ottomalloc.o
+# manual (needs root): see tests/suid.c.  tests/suid_check is the same
+# program, which make test runs unprivileged (tests/check_suid.sh).
+tests/suid tests/suid_check: tests/suid.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/suid.c ottomalloc.o $(LIBS)
 
 # Linked as libottomalloc.so is, plus an object that exports a symbol of
@@ -199,7 +200,8 @@ tests/libotto_leak.so: ottomalloc.o otto_exports.map
 
 TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
-		tests/conf_test tests/pagesize_test tests/dlclose_test
+		tests/conf_test tests/pagesize_test tests/dlclose_test \
+		tests/suid_check
 
 test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	    tests/libotto_leak.so
@@ -222,6 +224,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
+	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libottomalloc.so || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh tests/libotto_leak.so \
 	    check_exports_leak || rc=1; \

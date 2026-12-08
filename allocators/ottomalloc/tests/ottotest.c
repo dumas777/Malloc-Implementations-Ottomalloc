@@ -33,6 +33,8 @@
 #include "../ottomalloc.h"
 
 /* test hooks, in the test builds only (-DOTTO_TEST_HOOKS) */
+uint32_t otto_test_uniform(uint32_t);
+void	otto_test_set_uniform(uint32_t (*)(uint32_t));
 int	otto_test_pool_count(void);
 void	otto_test_set_pool_index(int, int);
 void	otto_malloc_lock(int);		/* hidden, but linked in */
@@ -562,25 +564,90 @@ t_aligned_alloc(void)
  * mutex, because the lock is taken before upstream's recursion check.  It
  * now aborts with "recursive call".
  */
+static volatile sig_atomic_t reenter_signals;
+
 static void
 reenter(int sig)
 {
 	(void)sig;
+	reenter_signals++;
 	otto_free(otto_malloc(100));
+}
+
+/*
+ * Ends when a signal lands inside malloc or free, the handler re-enters,
+ * and the library aborts.  The test counts signals, not loop iterations:
+ * with a fixed number of iterations (and a 50 us timer) obsdmalloc's copy
+ * failed now and then on a busy FreeBSD 15.1 VM, when too few signals
+ * came for one to land inside the allocator.  Now only REENTRY_SIGNALS
+ * signals without a re-entry fail it, and a slow or stalled timer only
+ * makes it take longer (the runner's alarm bounds it).  From obsdmalloc.
+ */
+#define REENTRY_SIGNALS	500
+
+/*
+ * Where there is no ITIMER_PROF (GNU/Hurd: setitimer() fails with ENOSYS
+ * for it), a thread sends the SIGPROFs to the main thread instead, every
+ * 10 ms.  ITIMER_REAL is no substitute: its SIGALRM is the runner's
+ * watchdog.
+ */
+static pthread_t reentry_target;
+
+static void *
+reentry_ticker(void *arg)
+{
+	struct timespec ts = { 0, 10000000 };
+
+	(void)arg;
+	for (;;) {
+		nanosleep(&ts, NULL);
+		pthread_kill(reentry_target, SIGPROF);
+	}
+	return NULL;
 }
 
 static void
 t_signal_reentry(void)
 {
-	struct itimerval it = { { 0, 50 }, { 0, 50 } };
-	int i;
+	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
+	sig_atomic_t seen = 0;
+	unsigned long i;
+	int ticker = 0;
+	pthread_t t;
 
 	/* CPU-time timer: the runner's alarm() stays as the hang watchdog,
-	 * and a thread blocked on a lock gets no further SIGPROFs */
+	 * and a thread blocked on a lock gets no further SIGPROFs.  10 ms,
+	 * one clock tick at hz=100: below that, FreeBSD 15.1 (VM, hz=100)
+	 * sometimes stopped the timer after one or two signals.  No kernel
+	 * sends SIGPROF more often than its clock ticks anyway.
+	 * OTTO_TEST_REENTRY_TICKER=1 uses the thread anyway, so that it is
+	 * tested where ITIMER_PROF works too (signal_reentry_ticker). */
 	signal(SIGPROF, reenter);
-	setitimer(ITIMER_PROF, &it, NULL);
-	for (i = 0; i < 100000000; i++)
-		otto_free(otto_malloc(1 + (size_t)i % 5000));
+	if (getenv("OTTO_TEST_REENTRY_TICKER") != NULL ||
+	    setitimer(ITIMER_PROF, &it, NULL) != 0) {
+		sigset_t set;
+
+		/* only the main thread takes SIGPROF */
+		sigemptyset(&set);
+		sigaddset(&set, SIGPROF);
+		reentry_target = pthread_self();
+		pthread_sigmask(SIG_BLOCK, &set, NULL);
+		CHECK(pthread_create(&t, NULL, reentry_ticker, NULL) == 0);
+		pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+		ticker = 1;
+	}
+	for (i = 0; reenter_signals < REENTRY_SIGNALS; i++) {
+		otto_free(otto_malloc(1 + (size_t)(i % 5000)));
+		if (!ticker && (i & 0xfffff) == 0xfffff) {
+			/* no signal for 2^20 rounds: the timer stalled */
+			if (reenter_signals == seen)
+				setitimer(ITIMER_PROF, &it, NULL);
+			seen = reenter_signals;
+		}
+	}
+	fprintf(stderr, "%d signals, none re-entered malloc\n",
+	    (int)reenter_signals);
+	CHECK(0);
 }
 
 static void
@@ -1758,6 +1825,31 @@ t_conf_notdir_silent(void)
 }
 
 /*
+ * OTTO FIX (#34), from obsdmalloc (OBM 13): OpenBSD's arc4random_uniform()
+ * returns 0 for any bound below 2, and malloc.c relies on it (its pool
+ * placement bound, d_avail, is 0 when the pool descriptors fill their
+ * pages exactly).  NetBSD's libc divides by the bound and dies of SIGFPE
+ * on 0.  Stand in for that libc and check the bound below 2 never gets
+ * through.
+ */
+static uint32_t
+netbsd_uniform(uint32_t upper_bound)
+{
+	if (upper_bound == 0)
+		raise(SIGFPE);		/* as NetBSD's division does */
+	return arc4random() % upper_bound;
+}
+
+static void
+t_uniform_small_bounds(void)
+{
+	otto_test_set_uniform(netbsd_uniform);
+	CHECK(otto_test_uniform(0) == 0);
+	CHECK(otto_test_uniform(1) == 0);
+	CHECK(otto_test_uniform(7) < 7);
+}
+
+/*
  * OTTO FIX (#19), from obsdmalloc (OBM 5): each pool keeps a batch of up
  * to 31 unused random bytes in its descriptor, which fork copies, so every
  * child started out making its parent's next choices (chunk slots,
@@ -2183,6 +2275,8 @@ static const struct test tests[] = {
 	{ "aligned_alloc_C",	t_aligned_alloc,	OPT("C"), E_OK, NULL },
 	{ "signal_reentry",	t_signal_reentry,	NULL,	E_ABORT,
 	    "recursive call" },
+	{ "signal_reentry_ticker", t_signal_reentry, "OTTO_TEST_REENTRY_TICKER=1",
+	    E_ABORT, "recursive call" },
 	{ "recallocarray",	t_recallocarray,	NULL,	E_OK, NULL },
 	{ "recallocarray_memalign", t_recallocarray_memalign, NULL, E_OK, NULL },
 	{ "recallocarray_memalign_C", t_recallocarray_memalign, OPT("C"),
@@ -2330,6 +2424,7 @@ static const struct test tests[] = {
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
+	{ "uniform_small_bounds", t_uniform_small_bounds, NULL,	E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL,	E_ABORT,
 	    "double free" },
 	{ "cancel_during_setup", t_cancel_during_setup, NULL,	E_OK, NULL },

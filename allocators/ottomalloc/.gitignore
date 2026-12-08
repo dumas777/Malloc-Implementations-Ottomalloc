@@ -7,6 +7,7 @@
 /tests/conf_test
 /tests/pagesize_test
 /tests/suid
+/tests/suid_check
 /tests/ottotest.conf
 /tests/fuzz_ops
 /tests/fuzz_ops_plain
