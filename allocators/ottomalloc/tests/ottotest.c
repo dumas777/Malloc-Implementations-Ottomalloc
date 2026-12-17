@@ -453,24 +453,60 @@ t_realloc_grows_in_place(void)
 	CHECK(!"no block with free space after it");
 }
 
-#if defined(__linux__)
-/* Address space in use, from /proc/self/statm, in bytes. */
+/*
+ * Address space in use, in bytes, on any system that enforces RLIMIT_AS
+ * on mmap(): the smallest soft limit under which one more page can still
+ * be mapped, less that page, found by bisection.  Before, the test read
+ * /proc/self/statm and so ran only on Linux, and nothing checked #14 on
+ * NetBSD, the system it was made for (obsdmalloc, 2026-12-07).  Returns
+ * 0 where the limit cannot be set or is not enforced (a page still maps
+ * under a one-page limit).  Nothing else may map memory meanwhile: the
+ * test is single-threaded.
+ */
 static size_t
 vm_size(void)
 {
-	unsigned long pages = 0;
-	FILE *f = fopen("/proc/self/statm", "r");
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), lo, hi, mid;
+	struct rlimit old, rl;
+	void *q;
 
-	CHECK(f != NULL);
-	CHECK(fscanf(f, "%lu", &pages) == 1);
-	fclose(f);
-	return pages * (size_t)sysconf(_SC_PAGESIZE);
+	if (getrlimit(RLIMIT_AS, &old) != 0)
+		return 0;
+	rl = old;
+	lo = 1;				/* in pages: fails here, ... */
+	hi = ((size_t)1 << 46) / pg;	/* ... maps here */
+	if (old.rlim_cur != RLIM_INFINITY && old.rlim_cur / pg < hi)
+		hi = (size_t)(old.rlim_cur / pg);
+	rl.rlim_cur = (rlim_t)lo * pg;
+	if (setrlimit(RLIMIT_AS, &rl) != 0)
+		return 0;
+	q = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (q != MAP_FAILED) {		/* not enforced */
+		munmap(q, pg);
+		CHECK(setrlimit(RLIMIT_AS, &old) == 0);
+		return 0;
+	}
+	while (hi - lo > 1) {
+		mid = lo + (hi - lo) / 2;
+		rl.rlim_cur = (rlim_t)mid * pg;
+		CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+		q = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (q != MAP_FAILED) {
+			munmap(q, pg);
+			hi = mid;
+		} else
+			lo = mid;
+	}
+	CHECK(setrlimit(RLIMIT_AS, &old) == 0);
+	return (hi - 1) * pg;
 }
 
 /*
  * OTTO FIX (#14), from obsdmalloc (OBM 1): growing a large block in place
  * maps the pages after it.  Without a flag that refuses to replace a
- * mapping (NetBSD, and tests/ottotest_hintonly), the address is
+ * mapping (NetBSD, Solaris, and tests/ottotest_hintonly), the address is
  * only a hint, and when something is already mapped there the kernel puts
  * the pages elsewhere.  Those pages leaked, on every such realloc.  Run
  * with the page cache off ('<<<<<<<'), so freed blocks are really unmapped.
@@ -483,13 +519,17 @@ t_realloc_hint_no_leak(void)
 
 	otto_free(otto_malloc(sz));
 	before = vm_size();
+	if (before == 0) {
+		fprintf(stderr, "RLIMIT_AS is not enforced here: "
+		    "realloc_hint_no_leak checks nothing\n");
+		return;
+	}
 	for (i = 0; i < 200; i++) {
 		unsigned char *p = otto_malloc(sz), *s, *q;
 
 		CHECK(p != NULL);
 		/* occupy the page right after the block, if it is free */
-		s = mmap(p + sz, pg, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+		s = map_at(p + sz, pg);
 		fill(p, sz, 9);
 		q = otto_realloc(p, 2 * sz);
 		CHECK(q != NULL && check_fill(q, sz, 9));
@@ -500,7 +540,6 @@ t_realloc_hint_no_leak(void)
 	/* 200 leaks would be 12.5 MiB */
 	CHECK(vm_size() < before + 2 * 1024 * 1024);
 }
-#endif
 
 static void
 t_memalign(void)
@@ -1971,14 +2010,36 @@ t_mmap_scattered(void)
 #endif
 }
 
-/* Option M is on by default; m turns it off, a later M on again. */
+/*
+ * Option M's default, the test's own copy of the rule in ottomalloc.c
+ * (OTTO_RANDMAP_DEFAULT): off on GNU/Hurd, where GNU Mach keeps a
+ * process's page tables until it exits (#35), and on NetBSD, whose kernel
+ * panicked freeing the page tables of a process that had used it (#36);
+ * on everywhere else.  The tests about M ask for it with OPT("M").
+ */
+#if defined(__gnu_hurd__) || defined(__NetBSD__)
+#define WANT_M	0
+#else
+#define WANT_M	1
+#endif
+
+/*
+ * Option M is on by default (WANT_M); m turns it off, a later M on again.
+ * An undo is tested after its own letter (Mm), never only from the
+ * default, which may already be off.
+ */
 static void
 t_randmap_option(void)
 {
 	const char *o = getenv("OTTO_MALLOC_OPTIONS");
-	int want = o == NULL || strrchr(o, 'm') == NULL ||
-	    (strrchr(o, 'M') != NULL && strrchr(o, 'M') > strrchr(o, 'm'));
+	const char *on = o != NULL ? strrchr(o, 'M') : NULL;
+	const char *off = o != NULL ? strrchr(o, 'm') : NULL;
+	int want = WANT_M;
 
+	if (on != NULL && (off == NULL || on > off))
+		want = 1;
+	else if (off != NULL)
+		want = 0;
 	otto_free(otto_malloc(1));		/* options are read */
 	CHECK(otto_test_randmap_on() == want);
 }
@@ -1994,14 +2055,18 @@ t_randmap_option(void)
  * bottom up, just above that space; FreeBSD 15 also places the main stack low.
  * Where the kernel maps above the highest address tried (48-bit aarch64,
  * near 2^48; the pattern build lowers the cap so that x86_64 has it too),
- * there must still be a range.
+ * there must still be a range.  The stack's growth space is its size
+ * limit below it, the hard one where finite (a program may raise its soft
+ * one to it), else the soft one, else the 512 MiB the library assumes.
+ * Until 2026-12-17 only the stack's own address was checked (from
+ * obsdmalloc, 2026-12-07).
  */
 static void
 t_randmap_range(void)
 {
 	extern char end;
 	uintptr_t r[2], here = (uintptr_t)&r, d0 = (uintptr_t)&end, d1 = 0;
-	uintptr_t cap = (uintptr_t)1 << 40;
+	uintptr_t cap = (uintptr_t)1 << 40, s0 = (uintptr_t)512 << 20;
 	struct rlimit rl;
 
 #if !(defined(__FreeBSD__) && (defined(__aarch64__) || defined(__riscv)))
@@ -2016,11 +2081,19 @@ t_randmap_range(void)
 	if (r[1] == 0)
 		return;
 	CHECK(r[0] < r[1]);
-	if (r[0] <= here && here < r[1])
-		fprintf(stderr, "range %#lx..%#lx holds the stack at %#lx\n",
-		    (unsigned long)r[0], (unsigned long)r[1],
-		    (unsigned long)here);
-	CHECK(!(r[0] <= here && here < r[1]));
+	if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
+			s0 = (uintptr_t)rl.rlim_max;
+		else if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < cap)
+			s0 = (uintptr_t)rl.rlim_cur;
+	}
+	s0 = here > s0 ? here - s0 : 0;
+	if (!(r[1] <= s0 || r[0] > here))
+		fprintf(stderr, "range %#lx..%#lx overlaps the stack at %#lx "
+		    "or its growth space from %#lx\n", (unsigned long)r[0],
+		    (unsigned long)r[1], (unsigned long)here,
+		    (unsigned long)s0);
+	CHECK(r[1] <= s0 || r[0] > here);
 	/* the hard limit, as a program may raise its soft one */
 	if (getrlimit(RLIMIT_DATA, &rl) == 0) {
 		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
@@ -2226,20 +2299,27 @@ struct test {
 
 static const struct test tests[] = {
 	{ "small_sizes",	t_small_sizes,		NULL,	E_OK, NULL },
-	{ "mmap_scattered",	t_mmap_scattered,	NULL,	E_OK, NULL },
-	{ "mmap_scattered_S",	t_mmap_scattered,	OPT("S"), E_OK, NULL },
+	/* about M: asked for, whatever the default (off on GNU/Hurd, NetBSD) */
+	{ "mmap_scattered",	t_mmap_scattered,	OPT("M"), E_OK, NULL },
+	{ "mmap_scattered_S",	t_mmap_scattered,	OPT("SM"), E_OK, NULL },
 	{ "randmap_option",	t_randmap_option,	NULL,	E_OK, NULL },
+	{ "randmap_option_M",	t_randmap_option,	OPT("M"), E_OK, NULL },
 	{ "randmap_option_m",	t_randmap_option,	OPT("m"), E_OK, NULL },
 	{ "randmap_option_mM",	t_randmap_option,	OPT("mM"), E_OK, NULL },
-	{ "randmap_range",	t_randmap_range,	NULL,	E_OK, NULL },
-	{ "randmap_fallback",	t_randmap_fallback,	NULL,	E_OK, NULL },
-	{ "fork_new_window",	t_fork_new_window,	NULL,	E_OK, NULL },
+	/* m must undo M where M is off by default too (GNU/Hurd, NetBSD) */
+	{ "randmap_option_Mm",	t_randmap_option,	OPT("Mm"), E_OK, NULL },
+	{ "randmap_range",	t_randmap_range,	OPT("M"), E_OK, NULL },
+	{ "randmap_fallback",	t_randmap_fallback,	OPT("M"), E_OK, NULL },
+	{ "fork_new_window",	t_fork_new_window,	OPT("M"), E_OK, NULL },
 	{ "sealed",		t_sealed,		NULL,	E_OK, NULL },
 	{ "sealed_S",		t_sealed,		OPT("S"), E_OK, NULL },
-	{ "seal_refused_eperm",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=1", E_OK, NULL },
-	{ "seal_refused_eacces", t_seal_refused, "OTTO_TEST_SEAL_ERRNO=13", E_OK, NULL },
-	{ "seal_einval_aborts",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=22", E_ABORT,
-	    "mimmutable1 failed" },
+	/* by name, never number: GNU/Hurd's EPERM is 0x40000001 */
+	{ "seal_refused_eperm",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=EPERM", E_OK,
+	    NULL },
+	{ "seal_refused_eacces", t_seal_refused, "OTTO_TEST_SEAL_ERRNO=EACCES",
+	    E_OK, NULL },
+	{ "seal_einval_aborts",	t_seal_refused,	"OTTO_TEST_SEAL_ERRNO=EINVAL",
+	    E_ABORT, "mimmutable1 failed" },
 	{ "fork_no_seal",	t_fork_no_seal,		NULL,	E_OK, NULL },
 	{ "small_sizes_S",	t_small_sizes,		OPT("S"), E_OK, NULL },
 	{ "large_sizes",	t_large_sizes,		NULL,	E_OK, NULL },
@@ -2265,10 +2345,8 @@ static const struct test tests[] = {
 	{ "realloc_null",	t_realloc_null,		NULL,	E_OK, NULL },
 	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL },
 	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL },
-#if defined(__linux__)
 	{ "realloc_hint_no_leak", t_realloc_hint_no_leak, OPT("<<<<<<<"),
 	    E_OK, NULL },
-#endif
 	{ "memalign",		t_memalign,		NULL,	E_OK, NULL },
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },

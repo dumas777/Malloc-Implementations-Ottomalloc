@@ -395,6 +395,37 @@ otto_arc4random_uniform(uint32_t upper_bound)
 }
 #define arc4random_uniform	otto_arc4random_uniform
 
+/*
+ * Option M's default (OTTO FIX #23, random placement), which malloc.c's
+ * omalloc_init() sets before reading the options.  On, except:
+ *
+ * OTTO FIX (#35): off on GNU/Hurd.  GNU Mach frees a process's page
+ * tables only when it exits, not on munmap(), and its slab keeps the
+ * memory even then.  Each new 64 MiB window costs up to 32 page table
+ * pages; in obsdmalloc one test under SU took 400 MB of them, and twice
+ * the whole system hung soon after.  From obsdmalloc's OBM FIX #22.
+ *
+ * OTTO FIX (#36): off on NetBSD.  NetBSD 11.1's kernel (amd64) panicked
+ * ("fatal page fault in supervisor mode" in pmap_remove_all(), from exit)
+ * when a process that had used M exited: a page table page counted more
+ * entries than it held, and the exit-time scan, which stops only on that
+ * count, read past its end (obsdmalloc's fork_threads under M, 2026-12-09).
+ * What corrupts the count was not found, nor whether NetBSD's other
+ * pmaps share it, so off on all of NetBSD, by the owner's decision.  From
+ * obsdmalloc's OBM FIX #23.
+ *
+ * Both by system name: no program can see either quirk.  M still turns
+ * random placement on there.  tests/ottotest.c's randmap_option checks
+ * the default against its own copy of this rule.
+ */
+#ifndef OTTO_RANDMAP_DEFAULT
+#if defined(__gnu_hurd__) || defined(__NetBSD__)
+#define OTTO_RANDMAP_DEFAULT	0
+#else
+#define OTTO_RANDMAP_DEFAULT	1
+#endif
+#endif
+
 /* ------------------------------------------------------------------ */
 
 #include "openbsd/malloc.c"
@@ -403,7 +434,8 @@ otto_arc4random_uniform(uint32_t upper_bound)
 #undef vdprintf
 
 /*
- * OTTO FIX (#23), option M (on by default): every mapping made at no
+ * OTTO FIX (#23), option M (on by default, except on GNU/Hurd and NetBSD:
+ * OTTO_RANDMAP_DEFAULT, #35, #36): every mapping made at no
  * particular address goes to a random one, as all mmap()s do on OpenBSD,
  * whose malloc relies on that.  Linux and FreeBSD randomise only where the
  * mapping area starts and then pack mappings together: an overflow off the
@@ -720,6 +752,28 @@ otto_randmap(size_t len, int prot, int flags, int fd, off_t off)
 static uintptr_t otto_sealed_block;	/* for the tests */
 static size_t otto_sealed_block_len;
 
+#ifdef OTTO_TEST_HOOKS
+/*
+ * OTTO_TEST_SEAL_ERRNO names the errno (EPERM, EACCES, EINVAL, ENOSYS),
+ * so that the tests never write its number: GNU/Hurd's EPERM is
+ * 0x40000001, and "1" there would be another error, which aborts.  A
+ * number is still taken as one.  From obsdmalloc (2026-12-05).
+ */
+static int
+otto_test_errno(const char *s)
+{
+	if (strcmp(s, "EPERM") == 0)
+		return EPERM;
+	if (strcmp(s, "EACCES") == 0)
+		return EACCES;
+	if (strcmp(s, "EINVAL") == 0)
+		return EINVAL;
+	if (strcmp(s, "ENOSYS") == 0)
+		return ENOSYS;
+	return atoi(s);
+}
+#endif
+
 static int
 otto_seal(void *p, size_t len, int prot)
 {
@@ -739,7 +793,7 @@ otto_seal(void *p, size_t len, int prot)
 #ifdef OTTO_TEST_HOOKS
 	if (getenv("OTTO_TEST_SEAL_ERRNO") != NULL) {
 		r = -1;
-		errno = atoi(getenv("OTTO_TEST_SEAL_ERRNO"));
+		errno = otto_test_errno(getenv("OTTO_TEST_SEAL_ERRNO"));
 	}
 #endif
 	return r;

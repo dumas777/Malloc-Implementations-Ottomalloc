@@ -231,6 +231,12 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
+	static_runs=1; \
+	if echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) -static \
+	    -x c -o otto_probe_static.out - $(LIBS) > /dev/null 2>&1 && \
+	    ! (ulimit -c 0; ./otto_probe_static.out) > /dev/null 2>&1; then \
+	    static_runs=; \
+	fi; \
 	early=; \
 	if $(CC) $(CFLAGS) -static -o otto_probe_static.out \
 	    tests/static_open_probe.c $(LIBS) > /dev/null 2>&1 && \
@@ -240,7 +246,10 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	        "open() crashes there in a static program, whatever the malloc"; \
 	fi; \
 	rm -f otto_probe_static.out; \
-	if $(CC) $(CFLAGS) -Wall $$early -static -o tests/static_test \
+	if [ -z "$$static_runs" ]; then \
+	echo "static_test: a static program from $(CC) does not run here" \
+	    "(GNU/Hurd with clang: killed at once, whatever the malloc); skipped"; \
+	elif $(CC) $(CFLAGS) -Wall $$early -static -o tests/static_test \
 	    tests/static_test.c ottomalloc.o $(LIBS) > tests/log-static-link.txt 2>&1; \
 	then run static ./tests/static_test; else \
 	echo "static_test: $(CC) cannot link a static program here; skipped" \
@@ -254,7 +263,15 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 #
 #   make fuzz                 built-in random driver under ASan+UBSan,
 #                             FUZZ_SECS seconds per option set
-#   make fuzz-libfuzzer CC=clang      coverage-guided, needs libFuzzer
+#   make fuzz-libfuzzer CC=clang      coverage-guided, needs libFuzzer;
+#                             FUZZ_M_SECS with the default options, then
+#                             FUZZ_SECS under m (see the target)
+#   make tsan                 the threaded driver under ThreadSanitizer,
+#                             split as make fuzz-libfuzzer is
+#
+# tests/fuzz_ops, _tsan and _libfuzzer depend on the sources only, not on
+# CC: delete them before running with the other compiler, or the old
+# binary runs again.
 #
 # A failing input is saved as tests/fuzz-crash-<options>.bin; replay it
 # with: OTTO_MALLOC_OPTIONS=<options> ./tests/fuzz_ops <file>
@@ -262,6 +279,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 SAN =		-fsanitize=address,undefined -fno-sanitize-recover=all \
 		-fno-omit-frame-pointer
 FUZZ_SECS =	30
+FUZZ_M_SECS =	20
 FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
 
 tests/ottomalloc_san.o: $(SRCS)
@@ -295,17 +313,32 @@ tests/fuzz_ops_tsan: tests/fuzz_ops.c $(SRCS)
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -o $@ tests/fuzz_ops.c \
 	    ottomalloc.c $(LIBS)
 
+# Option M (random placement) only for FUZZ_M_SECS: TSan maps shadow
+# memory for every region the program maps and never unmaps it, and
+# scattered regions' shadow never merges, so under M the process gains
+# about 1,100 mappings a second until vm.max_map_count (65530 on Linux)
+# stops TSan's own mmap (ENOMEM, about 50 s in; measured in obsdmalloc,
+# whose M is the same code).  The rest of the run is under m; any options
+# in OTTO_MALLOC_OPTIONS apply to both parts (M where they turn it on).
+# Where M is off by default (GNU/Hurd, NetBSD), both parts run under m.
 tsan: tests/fuzz_ops_tsan
-	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
+	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_M_SECS)
+	OTTO_MALLOC_OPTIONS="$${OTTO_MALLOC_OPTIONS}m" \
+	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c $(SRCS)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
 	    $(OTTO_CFLAGS) -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
 	    -DOTTO_LIBFUZZER -o $@ tests/fuzz_ops.c ottomalloc.c $(LIBS)
 
+# The same split as make tsan, for ASan's shadow: in obsdmalloc, under M,
+# RSS grew by about 25 MB per 1,000 inputs and passed libFuzzer's 2 GB
+# limit after about 80,000 (75 s); under m, 377 MB after 200,000.
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 	mkdir -p tests/corpus
-	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
+	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_M_SECS) tests/corpus
+	OTTO_MALLOC_OPTIONS="$${OTTO_MALLOC_OPTIONS}m" \
+	    ./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_SECS) tests/corpus
 
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \

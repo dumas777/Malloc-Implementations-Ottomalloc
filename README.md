@@ -27,14 +27,33 @@ The library is compiled for one page size, and that page size must equal the run
 
 ## Options
 
-The option letters are OpenBSD's (see its `malloc(3)`), read from:
+The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3)). These are all of them; each letter's lowercase form turns it off again (`j` lowers the junk level by one, and `s` undoes all of `S`). The letters are applied in order, so a later one wins.
+
+| Letter | Default | Effect |
+|---|---|---|
+| `C` | off | Canaries: bytes after each chunk, checked when it is freed. |
+| `F` | off | Free checks: freed chunks waiting for reuse are checked for double frees and writes after free. Also turns on `U`. |
+| `G` | off | Guard pages: each allocation of a page or more is followed by an inaccessible page. |
+| `J` | level 1 | More junk filling (levels 0 to 2). At level 1, freed small chunks are filled with junk; level 2 junks more. |
+| `M` | on | Random placement of the allocator's mappings (ottomalloc's own letter: see below). Off by default on GNU/Hurd and NetBSD. |
+| `R` | off | `realloc()` always moves the block, even when it would fit where it is. |
+| `S` | off | Security auditing: `CFGJ` and no page cache. |
+| `U` | off | Freed pages kept in the page cache are made inaccessible, so a use after free of them crashes. |
+| `X` | off | Abort when out of memory, instead of returning NULL. |
+| `>` / `<` | 64 pages | Double or halve the page cache (at most 256 pages; `<` can bring it to 0). |
+| `+` / `-` | 8 pools | Double or halve the number of pools (2 to 32). |
+
+`S` is meant for auditing a program, not for everyday use. With no page cache, every freed page goes back to the kernel at once and the next allocation maps it afresh, so a large program keeps many more mappings, and where the kernel scatters them each needs page tables of its own, which cannot be paged out. Measured with obsdmalloc (the same allocator as the system's malloc) and Firefox on FreeBSD 15.1 with `vm.cluster_anon=0` (anonymous mappings not clustered): 217,000 mappings and 680 MB of page tables under `S`, against 23,000 and 76 MB with the system's malloc; under memory pressure the kernel then killed Firefox. With the default `vm.cluster_anon=1`, `S` needed 65 MB. For daily use, choose letters such as `CFGJU` instead.
+
+One letter is ottomalloc's own, not OpenBSD's:
+- `M`/`m`: random placement of the allocator's mappings, on by default (except on GNU/Hurd, whose kernel keeps a process's page tables until it exits: there `M` could fill the kernel's own memory map and hang the system; and on NetBSD, whose amd64 kernel panicked freeing the page tables of a process that had used it; `M` still turns it on, at that risk). OpenBSD's kernel puts every `mmap()` at a random address; Linux and the other BSDs randomise only where the mapping area starts and then pack mappings next to each other, so an overflow off the end of one large block runs into the next, and one leaked address gives away the others. With `M`, ottomalloc picks random addresses itself, never in the space kept for the stack or the data segment. `m` turns it off; when no random address can be had, the kernel places the mapping, so allocations never fail for want of one.
+
+They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/ottomalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl),
 2. `OTTO_MALLOC_OPTIONS`, which is ignored in set-user-ID and set-group-ID programs (`MALLOC_OPTIONS` is left to the system allocator),
 3. `const char *const otto_malloc_options = "...";` defined in the program.
 
 Every detected error is fatal: the library prints a diagnostic and calls `abort()`.
-
-One letter is ottomalloc's own: `M` (on by default) puts every mapping the allocator makes at a random address, as OpenBSD's kernel does for every `mmap()`; Linux and FreeBSD pack mappings together, so an overflow off the end of one large block runs into the next. `m` turns it off.
 
 ### The options file
 

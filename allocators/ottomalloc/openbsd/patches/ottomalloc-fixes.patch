@@ -84,8 +84,13 @@ tests/ottotest.c.
     omalloc_init() calls otto_randmap_setup() once the canary key is
     set.  The placement itself is in ottomalloc.c's otto_mmap().
 
+#35 Option M is off by default on GNU/Hurd, whose kernel keeps page
+    tables until a process exits, and (#36) on NetBSD, whose kernel
+    panicked at exit: omalloc_init() sets mopts.randmap to
+    OTTO_RANDMAP_DEFAULT, which ottomalloc.c defines by system name.
+
 (#3, #4, #8, #11, #19, #20, #21, #22, #24 and #34 are in ottomalloc.c /
-compat/, not in malloc.c; #15 and #23 are in both.)
+compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
 
 --- a/malloc.c
 +++ b/malloc.c
@@ -151,7 +156,7 @@ compat/, not in malloc.c; #15 and #23 are in both.)
  	mopts.malloc_mutexes = 8;
  	mopts.def_malloc_junk = 1;
  	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
-+	mopts.randmap = 1;		/* OTTO FIX (#23) */
++	mopts.randmap = OTTO_RANDMAP_DEFAULT;	/* OTTO FIX (#23, #35, #36) */
  
  	for (i = 0; i < 3; i++) {
  		switch (i) {

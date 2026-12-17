@@ -539,7 +539,7 @@ omalloc_init(void)
 	mopts.malloc_mutexes = 8;
 	mopts.def_malloc_junk = 1;
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
-	mopts.randmap = 1;		/* OTTO FIX (#23) */
+	mopts.randmap = OTTO_RANDMAP_DEFAULT;	/* OTTO FIX (#23, #35, #36) */
 
 	for (i = 0; i < 3; i++) {
 		switch (i) {
