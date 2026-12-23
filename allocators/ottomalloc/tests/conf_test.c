@@ -9,11 +9,13 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../ottomalloc.h"
@@ -36,6 +38,13 @@ static const char LOOP[] = "";	/* marker: a symbolic link to itself */
 #define WARNING	"its options are not in effect"
 
 /*
+ * A child still running after this long is stuck at startup.  The parent
+ * kills it: on GNU/Hurd the child's own alarm() does nothing that early.
+ * From obsdmalloc.
+ */
+#define STUCK_SECS	5
+
+/*
  * Write conf (NULL: no file) with permissions perm (0: 0644), then
  * see whether 'X' took effect, and whether the child warned.
  */
@@ -43,7 +52,8 @@ static void
 check_perm(const char *name, const char *conf, int expect_abort,
     const char *mode, mode_t perm)
 {
-	int status, aborted, warned, expect_warn, fds[2];
+	int status, aborted, warned, expect_warn, stuck = 0, fds[2];
+	time_t start;
 	char err[4096];
 	size_t len = 0;
 	ssize_t n;
@@ -97,7 +107,6 @@ check_perm(const char *name, const char *conf, int expect_abort,
 	}
 	pid = fork();
 	if (pid == 0) {
-		alarm(5);		/* a hang at startup fails the test */
 		close(fds[0]);
 		dup2(fds[1], STDERR_FILENO);
 		if (child_env != NULL)
@@ -106,17 +115,32 @@ check_perm(const char *name, const char *conf, int expect_abort,
 		_exit(127);
 	}
 	close(fds[1]);
-	while ((n = read(fds[0], err + len, sizeof(err) - 1 - len)) > 0 ||
-	    (n < 0 && errno == EINTR))
-		if (n > 0)
-			len += (size_t)n;
+	start = time(NULL);
+	for (;;) {
+		struct pollfd pf = { .fd = fds[0], .events = POLLIN };
+
+		if (poll(&pf, 1, 500) > 0) {
+			n = read(fds[0], err + len, sizeof(err) - 1 - len);
+			if (n == 0 || (n < 0 && errno != EINTR))
+				break;
+			if (n > 0)
+				len += (size_t)n;
+		} else if (!stuck && time(NULL) - start > STUCK_SECS) {
+			stuck = 1;
+			kill(pid, SIGKILL);
+		}
+	}
 	close(fds[0]);
 	err[len] = '\0';
 	waitpid(pid, &status, 0);
 	aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 	/* warned exactly when the file is there but cannot be read */
 	warned = strstr(err, WARNING) != NULL;
-	if (warned != expect_warn) {
+	if (stuck) {
+		printf("%-24s FAIL\n    stuck at startup: killed after %d s\n",
+		    name, STUCK_SECS);
+		failures++;
+	} else if (warned != expect_warn) {
 		printf("%-24s FAIL\n    %s warning; stderr: %s\n", name,
 		    warned ? "unexpected" : "no", err);
 		failures++;

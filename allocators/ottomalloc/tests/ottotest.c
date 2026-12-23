@@ -545,11 +545,9 @@ t_realloc_hint_no_leak(void)
 
 	otto_free(otto_malloc(sz));
 	before = vm_size();
-	if (before == 0) {
-		fprintf(stderr, "RLIMIT_AS is not enforced here: "
-		    "realloc_hint_no_leak checks nothing\n");
-		return;
-	}
+	if (before == 0)
+		skip("the system does not enforce RLIMIT_AS, which this test "
+		    "measures with");
 	for (i = 0; i < 200; i++) {
 		unsigned char *p = otto_malloc(sz), *s, *q;
 
@@ -2358,7 +2356,7 @@ t_randmap_range(void)
 	CHECK(r[1] != 0);		/* there must be one */
 #endif
 	if (r[1] == 0)
-		return;
+		skip("random placement, option M, found no range here");
 	CHECK(r[0] < r[1]);
 	if (getrlimit(RLIMIT_STACK, &rl) == 0) {
 		if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < cap)
@@ -2402,7 +2400,7 @@ t_fork_new_window(void)
 
 	otto_free(otto_malloc(300000));	/* a mapping: there is a window */
 	if (otto_test_randmap_window() == 0)
-		return;			/* no option M here */
+		skip("random placement, option M, is off here");
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0)
@@ -2509,7 +2507,8 @@ t_sealed(void)
 {
 	otto_free(otto_malloc(1));
 	if (!kernel_can_seal())
-		return;
+		skip("ottomalloc cannot seal memory here: no mseal, no "
+		    "PROT_MAX, or a sandbox refuses it");
 	check_sealed();
 }
 
@@ -2559,7 +2558,9 @@ t_fork_no_seal(void)
 	}
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-	t_sealed();			/* the parent still seals */
+	otto_free(otto_malloc(1));
+	if (kernel_can_seal())		/* the parent still seals */
+		check_sealed();
 }
 
 /* -------------------------------------------------------------- table */
