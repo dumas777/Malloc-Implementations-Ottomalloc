@@ -20,6 +20,10 @@ tests/ottotest.c.
     positive, found by fuzzing).  The consistency check now compares in
     pages, as realloc() does.  recallocarray() discards the whole old
     block, not just oldsize bytes.
+#38 #5's relaxed check also applied with guard pages, where realloc()
+    never shrinks in place, and counted the guard page as data: a block
+    of two pages passed with any old size.  Upstream's own check applies
+    there again.
 
 #6  unmap(): with the big page cache shrunk below 4 slots (options
     '<<<<<' and '<<<<<<'), the slot index was used uninitialised:
@@ -616,7 +620,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  	r = findpool(p, *argpool, &pool, &saved_function);
  
  	REALSIZE(sz, r);
-@@ -2057,15 +2220,37 @@
+@@ -2057,15 +2220,42 @@
  				    sz, oldsize);
  		}
  	} else {
@@ -634,10 +638,15 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
 +		 * the old recorded size, whenever the new size still needs
 +		 * more than half of the pages.  Accept every old size such a
 +		 * realloc can leave behind; compare in pages, as it does.
++		 * OTTO FIX (#38): with guard pages realloc() always records
++		 * the new size, so upstream's stricter test holds.  Counting
++		 * the guard as data let a block of two pages pass with any
++		 * old size.
 +		 */
-+		if (PAGEROUND(oldsize + mopts.malloc_guard) <=
-+		    PAGEROUND(sz) / 2 &&
-+		    sz - mopts.malloc_guard != MALLOC_PAGESIZE)
++		if (sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
++		    (mopts.malloc_guard ?
++		    oldsize < (sz - mopts.malloc_guard) / 2 :
++		    PAGEROUND(oldsize) <= PAGEROUND(sz) / 2))
  			wrterror(pool,
  			    "recorded size %zu inconsistent with %zu",
  			    sz - mopts.malloc_guard, oldsize);
@@ -657,7 +666,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  	newptr = omalloc(pool, newsize, 0);
  	if (newptr == NULL)
  		goto done;
-@@ -2076,7 +2261,14 @@
+@@ -2076,7 +2266,14 @@
  	} else
  		memcpy(newptr, p, newsize);
  
@@ -673,7 +682,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  
  done:
  	if (*argpool != pool) {
-@@ -2156,7 +2348,7 @@
+@@ -2156,7 +2353,7 @@
  	if ((newnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  	    newnmemb > 0 && SIZE_MAX / newnmemb < size) {
  		d->active--;
@@ -682,7 +691,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
  		errno = ENOMEM;
-@@ -2168,7 +2360,7 @@
+@@ -2168,7 +2365,7 @@
  		if ((oldnmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
  		    oldnmemb > 0 && SIZE_MAX / oldnmemb < size) {
  			d->active--;
@@ -691,7 +700,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  			errno = EINVAL;
  			return NULL;
  		}
-@@ -2220,6 +2412,7 @@
+@@ -2220,6 +2417,7 @@
  {
  	size_t psz;
  	void *p, *caller = NULL;
@@ -699,7 +708,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  
  	/* If between half a page and a page, avoid MALLOC_MOVE. */
  	if (sz > MALLOC_MAXCHUNK && sz < MALLOC_PAGESIZE)
-@@ -2239,7 +2432,37 @@
+@@ -2239,7 +2437,37 @@
  				pof2 <<= 1;
  		} else
  			pof2 = sz;
@@ -738,7 +747,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  	}
  
  	if (sz >= SIZE_MAX - mopts.malloc_guard - MALLOC_PAGESIZE) {
-@@ -2282,9 +2505,18 @@
+@@ -2282,9 +2510,18 @@
  		else
  			memset(p, SOME_JUNK, psz - mopts.malloc_guard);
  	}
@@ -760,7 +769,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  
  	return p;
  }
-@@ -2305,7 +2537,7 @@
+@@ -2305,7 +2542,7 @@
  		_malloc_init(0);
  		d = getpool();
  	}
@@ -769,7 +778,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  	d->func = "posix_memalign";
  	if (d->active++) {
  		malloc_recurse(d);
-@@ -2314,7 +2546,7 @@
+@@ -2314,7 +2551,7 @@
  	SET_CALLER(d, caller(d));
  	r = omemalign(d, alignment, size, 0);
  	d->active--;
@@ -778,7 +787,7 @@ compat/, not in malloc.c; #15, #23, #35 and #36 are in both.)
  	if (r == NULL) {
  		if (mopts.malloc_xmalloc)
  			wrterror(d, "out of memory");
-@@ -2343,11 +2575,11 @@
+@@ -2343,11 +2580,11 @@
  		errno = EINVAL;
  		return NULL;
  	}
