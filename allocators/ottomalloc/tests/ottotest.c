@@ -29,12 +29,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(OTTO_EXTERNAL_ARC4RANDOM)
+#include <arc4random.h>		/* arc4random-musl's */
+#endif
 
 #include "../ottomalloc.h"
 
 /* test hooks, in the test builds only (-DOTTO_TEST_HOOKS) */
 uint32_t otto_test_uniform(uint32_t);
 void	otto_test_set_uniform(uint32_t (*)(uint32_t));
+void	otto_test_set_random(void (*)(void *, size_t));
+int	otto_test_kernel_random(void);
+void	otto_test_child_random(void *, size_t);
 int	otto_test_pool_count(void);
 void	otto_test_set_pool_index(int, int);
 void	otto_malloc_lock(int);		/* hidden, but linked in */
@@ -55,6 +61,16 @@ static int failures;
 		exit(1);						\
 	}								\
 } while (0)
+
+/* This system or build gives the test nothing to check: say why. */
+enum { SKIP_STATUS = 77 };
+
+static void
+skip(const char *why)
+{
+	fprintf(stderr, "%s", why);
+	exit(SKIP_STATUS);
+}
 
 static void
 fill(unsigned char *p, size_t n, unsigned seed)
@@ -1918,7 +1934,7 @@ first_alloc_in_child(void)
 }
 
 static void
-t_fork_first_choices(void)
+first_choices(void)
 {
 	int t, i, same = 0;
 
@@ -1929,6 +1945,24 @@ t_fork_first_choices(void)
 			same++;
 	}
 	CHECK(same <= 5);
+}
+
+/* In a fork child's own children too: its random bytes come from elsewhere. */
+static void
+t_fork_first_choices(void)
+{
+	int status;
+	pid_t pid;
+
+	first_choices();
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		first_choices();
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 /*
@@ -1968,6 +2002,171 @@ t_fork_threads(void)
 	stop_spinning = 1;
 	for (i = 0; i < SPIN; i++)
 		pthread_join(t[i], NULL);
+}
+
+/*
+ * fork() while other threads of the program are inside the C library's
+ * arc4random_buf(): otto_malloc() must still work in the child, from a new
+ * thread too.  FreeBSD's libc keeps its generator's lock held in the child
+ * and skips it only while the child has one thread.  From obsdmalloc
+ * (OBM 27).
+ *
+ * GNU/Hurd's glibc does the same to the source of all random bytes, its
+ * getrandom(): nothing the library could call works in such a child.  So
+ * after a failure, and only then, see whether that source, called without
+ * the library, hangs too.
+ */
+static void *
+arc4_spinner(void *arg)
+{
+	/* large: a generator with a lock then holds it nearly all the time */
+	static char buf[2][1 << 18];
+	char *b = buf[arg != NULL];
+
+	while (!stop_spinning)
+		arc4random_buf(b, sizeof(buf[0]));
+	return NULL;
+}
+
+static void *
+child_random_once(void *arg)
+{
+	char b[8];
+
+	(void)arg;
+	otto_test_child_random(b, sizeof(b));
+	return NULL;
+}
+
+static int
+child_random_hangs(void)
+{
+	pthread_t c;
+	int i, status;
+
+	for (i = 0; i < 20; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			alarm(2);
+			if (pthread_create(&c, NULL, child_random_once,
+			    NULL) != 0)
+				_exit(3);
+			pthread_join(c, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
+			return 1;
+	}
+	return 0;
+}
+
+static void
+t_fork_libc_random(void)
+{
+	pthread_t t[2], c;
+	int i, status;
+
+	otto_free(otto_malloc(1));	/* set up before the fork */
+	for (i = 0; i < 2; i++)
+		CHECK(pthread_create(&t[i], NULL, arc4_spinner,
+		    i == 0 ? NULL : &t) == 0);
+	for (i = 0; i < 20; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			alarm(10);
+			if (pthread_create(&c, NULL, child_worker, NULL) != 0)
+				_exit(3);
+			pthread_join(c, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
+		    child_random_hangs())
+			skip(otto_test_kernel_random() ?
+			    "known system bug: getentropy() hangs after fork, "
+			    "without ottomalloc too" :
+			    "known system bug: the C library's arc4random "
+			    "hangs after fork, and this build has no "
+			    "getentropy() to use instead");
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	stop_spinning = 1;
+	for (i = 0; i < 2; i++)
+		pthread_join(t[i], NULL);
+}
+
+/*
+ * The same on any system: with a stand-in for a C library whose generator
+ * must not be used in a fork child, no allocation there may call it,
+ * neither the first ones, which set the pools up, nor later ones, in the
+ * child's first thread or a new one.
+ */
+static pid_t random_owner;
+
+static void
+parent_only(void)
+{
+	static const char msg[] = "libc's arc4random used in a fork child\n";
+
+	if (getpid() != random_owner) {
+		(void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+		_exit(9);
+	}
+}
+
+static void
+parent_only_random(void *buf, size_t n)
+{
+	parent_only();
+	arc4random_buf(buf, n);
+}
+
+static uint32_t
+parent_only_uniform(uint32_t upper_bound)
+{
+	parent_only();
+	return arc4random_uniform(upper_bound);
+}
+
+static void
+t_fork_child_random(void)
+{
+	pthread_t c;
+	int i, status;
+
+	if (!otto_test_kernel_random())
+		skip("built without getentropy()");
+	random_owner = getpid();
+	otto_test_set_random(parent_only_random);
+	otto_test_set_uniform(parent_only_uniform);
+	for (i = 0; i < 2; i++) {
+		pid_t pid;
+
+		CHECK((otto_test_pool_count() > 0) == (i == 1));
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			unsigned int seen = 0, k;
+
+			child_worker(NULL);
+			for (k = 0; k < 500; k++)
+				seen |= 1U << otto_test_uniform(7);
+			if (seen != 0x7f)
+				_exit(4);
+			if (pthread_create(&c, NULL, child_worker, NULL) != 0)
+				_exit(3);
+			pthread_join(c, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		otto_free(otto_malloc(1));	/* now set up before the fork */
+	}
 }
 
 /*
@@ -2501,6 +2700,8 @@ static const struct test tests[] = {
 	{ "threads_stress_F",	t_threads_stress,	OPT("F"), E_OK, NULL },
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
+	{ "fork_libc_random",	t_fork_libc_random,	NULL,	E_OK, NULL },
+	{ "fork_child_random",	t_fork_child_random,	NULL,	E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
 	{ "uniform_small_bounds", t_uniform_small_bounds, NULL,	E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL,	E_ABORT,
@@ -2582,6 +2783,11 @@ run_one(const char *self, const struct test *t)
 	out[len] = '\0';
 	close(pfd[0]);
 
+	if (t->expect == E_OK && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == SKIP_STATUS) {
+		printf("%-24s skipped (%s)\n", t->name, out);
+		return 1;
+	}
 	switch (t->expect) {
 	case E_OK:
 		ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;

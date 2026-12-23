@@ -30,6 +30,16 @@ A4_CFLAGS !=	[ -z "$(ARC4RANDOM)" ] || \
 		echo "-I$(ARC4RANDOM)/include -DOTTO_EXTERNAL_ARC4RANDOM"
 A4_LIBS !=	[ -z "$(ARC4RANDOM)" ] || \
 		echo "-L$(ARC4RANDOM) -larc4random -Wl,-rpath,$(ARC4RANDOM)"
+# getentropy(3), for the random bytes of fork children (OTTO FIX #37):
+# declared in <unistd.h> or <sys/random.h>.  Without it they come from
+# arc4random(3) there too.
+ENTROPY_CFLAGS != printf '%s\n' '\#define _GNU_SOURCE' '\#include <unistd.h>' \
+		    '\#if __has_include(<sys/random.h>)' \
+		    '\#include <sys/random.h>' '\#endif' \
+		    'int main(void) { char b[8]; return getentropy(b, 8); }' | \
+		    $(CC) -Werror=implicit-function-declaration -x c \
+		    -o otto_entprobe.out - >/dev/null 2>&1 && \
+		    echo -DOTTO_HAVE_GETENTROPY; rm -f otto_entprobe.out
 # malloc.c includes <sys/queue.h>, which musl lacks: then compat/queue has
 # the LIST_* macros it uses.
 QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
@@ -37,7 +47,8 @@ QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
 # malloc.c type-puns pointers (*(uintptr_t *)&p), hence no strict aliasing.
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
-		-Icompat $(QUEUE_CFLAGS) $(A4_CFLAGS) $(HARDEN_CFLAGS)
+		-Icompat $(QUEUE_CFLAGS) $(ENTROPY_CFLAGS) $(A4_CFLAGS) \
+		$(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
 HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
@@ -137,7 +148,8 @@ tests/ottomalloc_hooks.o: $(SRCS)
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
 tests/ottotest: tests/ottotest.c tests/ottomalloc_hooks.o
-	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_hooks.o \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
+	    tests/ottomalloc_hooks.o \
 	    $(LIBS)
 
 tests/opts_global: tests/opts_global.c ottomalloc.o
@@ -167,18 +179,19 @@ tests/ottomalloc_pattern.o: $(SRCS)
 	    -o $@
 
 tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
-	$(CC) $(CFLAGS) -Wall -o $@ tests/ottotest.c tests/ottomalloc_pattern.o \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
+	    tests/ottomalloc_pattern.o \
 	    $(LIBS)
 
 # As if the kernel could not refuse to replace a mapping (NetBSD):
 # growing a block in place has only an address hint.
 tests/ottomalloc_hintonly.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_NO_NOREPLACE \
-	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
+	    -UOTTO_HAVE_GETENTROPY -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
 tests/ottotest_hintonly: tests/ottotest.c tests/ottomalloc_hintonly.o
-	$(CC) $(CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hintonly.o $(LIBS)
 
 tests/dlclose_test: tests/dlclose_test.c
@@ -344,7 +357,7 @@ clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
-	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out \
+	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
 	    otto_exports.map otto_ldprobe.map tests/libotto_leak.so \
 	    $(TESTS) tests/suid $(TEST_CONF)
 

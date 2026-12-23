@@ -55,6 +55,9 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#if defined(OTTO_HAVE_GETENTROPY) && __has_include(<sys/random.h>)
+#include <sys/random.h>		/* getentropy(), where not in unistd.h */
+#endif
 #if defined(__linux__)
 #include <sys/auxv.h>
 #endif
@@ -381,18 +384,97 @@ otto_dprintf(int fd, const char *fmt, ...)
  */
 #ifdef OTTO_TEST_HOOKS
 static uint32_t (*otto_uniform_impl)(uint32_t) = arc4random_uniform;
+static void (*otto_random_impl)(void *, size_t) = arc4random_buf;
 #define OTTO_UNIFORM(b)		otto_uniform_impl(b)
+#define OTTO_RANDOM(p, n)	otto_random_impl(p, n)
 #else
 #define OTTO_UNIFORM(b)		arc4random_uniform(b)
+#define OTTO_RANDOM(p, n)	arc4random_buf(p, n)
 #endif
+
+/*
+ * OTTO FIX (#37): in a fork child, random bytes come from the kernel, not
+ * from the C library's arc4random.  FreeBSD's libc (seen on 15.2) does not
+ * reset its generator's lock in the child: when another thread of the
+ * parent was in arc4random() at the fork, the lock stays held.  libc skips
+ * it while the child has one thread; once the child had started another,
+ * the next allocation that needed random bytes hung for good, with a pool
+ * lock held.  Our own calls cannot leave it held, since the prepare
+ * handler takes every pool lock; the program's can.  getentropy() takes
+ * no lock.  Should it fail, arc4random is used as before.  From
+ * obsdmalloc's OBM FIX #27, which has a generator of its own instead.
+ *
+ * Each thread fetches 256 bytes at a time: with a system call for every
+ * 32-byte batch, malloc and free took about 25% longer in fork children.
+ */
+static int otto_forked;		/* this process is a fork child */
+
+#ifdef OTTO_HAVE_GETENTROPY
+static _Thread_local unsigned char otto_kbuf[256];	/* getentropy()'s most */
+static _Thread_local size_t otto_kleft;		/* unused, at its start */
+
+/* n bytes from the kernel; -1 if it has none to give */
+static int
+otto_kernel_random(void *buf, size_t n)
+{
+	size_t left = otto_kleft;	/* always in range, even if a signal
+					   handler gets here too */
+	int saved_errno = errno;
+
+	if (n > sizeof(otto_kbuf))
+		return -1;
+	if (left < n) {
+		if (getentropy(otto_kbuf, sizeof(otto_kbuf)) != 0) {
+			errno = saved_errno;
+			return -1;
+		}
+		left = sizeof(otto_kbuf);
+	}
+	left -= n;
+	otto_kleft = left;
+	memcpy(buf, otto_kbuf + left, n);
+	explicit_bzero(otto_kbuf + left, n);
+	return 0;
+}
+#endif
+
+static void
+otto_arc4random_buf(void *buf, size_t n)
+{
+#ifdef OTTO_HAVE_GETENTROPY
+	if (otto_forked && otto_kernel_random(buf, n) == 0)
+		return;
+#endif
+	OTTO_RANDOM(buf, n);
+}
+
+static inline uint32_t
+otto_arc4random(void)
+{
+	uint32_t r;
+
+	otto_arc4random_buf(&r, sizeof(r));
+	return r;
+}
 
 static inline uint32_t
 otto_arc4random_uniform(uint32_t upper_bound)
 {
+	uint32_t r, min;
+
 	if (upper_bound < 2)
 		return 0;
-	return OTTO_UNIFORM(upper_bound);
+	if (!otto_forked)
+		return OTTO_UNIFORM(upper_bound);
+	/* OTTO FIX (#37): OpenBSD's method, on the kernel's bytes */
+	min = -upper_bound % upper_bound;
+	do
+		r = otto_arc4random();
+	while (r < min);
+	return r % upper_bound;
 }
+#define arc4random		otto_arc4random
+#define arc4random_buf		otto_arc4random_buf
 #define arc4random_uniform	otto_arc4random_uniform
 
 /*
@@ -1009,8 +1091,8 @@ otto_atfork_release(void)
  * descriptor, which fork copies, so every child began by making its
  * parent's next choices (chunk slots, delayed-free slots, cache picks):
  * sibling children handed out the same first address.  The child throws
- * each batch away, so its next choice draws on libc's arc4random, which
- * is fork-safe.  (A child made without libc's fork, by a raw clone(2),
+ * each batch away, so its next choice draws on fresh bytes, the kernel's
+ * (OTTO FIX #37).  (A child made without libc's fork, by a raw clone(2),
  * runs no handler and still repeats them.)
  */
 static void
@@ -1018,6 +1100,10 @@ otto_atfork_child(void)
 {
 	u_int i;
 
+	otto_forked = 1;		/* see otto_arc4random_buf(), #37 */
+#ifdef OTTO_HAVE_GETENTROPY
+	otto_kleft = 0;			/* the parent's, if it is a child too */
+#endif
 	otto_seal_off = 1;		/* see otto_mimmutable() */
 
 	/* a new placement window, not the parent's (option M, OTTO FIX #23) */
@@ -1440,6 +1526,9 @@ void	otto_test_set_pool_index(int, int);
 /* arc4random_uniform() as malloc.c sees it, and its stand-in. */
 uint32_t otto_test_uniform(uint32_t);
 void	otto_test_set_uniform(uint32_t (*)(uint32_t));
+void	otto_test_set_random(void (*)(void *, size_t));
+int	otto_test_kernel_random(void);
+void	otto_test_child_random(void *, size_t);
 
 uint32_t
 otto_test_uniform(uint32_t upper_bound)
@@ -1451,6 +1540,38 @@ void
 otto_test_set_uniform(uint32_t (*f)(uint32_t))
 {
 	otto_uniform_impl = f;
+}
+
+/* ... and for arc4random() and arc4random_buf(). */
+void
+otto_test_set_random(void (*f)(void *, size_t))
+{
+	otto_random_impl = f;
+}
+
+/*
+ * What fork children draw random bytes from (#37), called directly, and
+ * whether that is getentropy(3).
+ */
+void
+otto_test_child_random(void *buf, size_t n)
+{
+#ifdef OTTO_HAVE_GETENTROPY
+	if (getentropy(buf, n) != 0)
+		abort();
+#else
+	OTTO_RANDOM(buf, n);
+#endif
+}
+
+int
+otto_test_kernel_random(void)
+{
+#ifdef OTTO_HAVE_GETENTROPY
+	return 1;
+#else
+	return 0;
+#endif
 }
 
 /* The number of pools, 0 before they exist. */
