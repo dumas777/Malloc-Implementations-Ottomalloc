@@ -27,5 +27,6 @@ crash-*
 /otto_ldprobe.o
 /otto_ldprobe.out
 /otto_entprobe.out
+otto_hurdprobe.out
 /otto_exports.map
 /otto_ldprobe.map

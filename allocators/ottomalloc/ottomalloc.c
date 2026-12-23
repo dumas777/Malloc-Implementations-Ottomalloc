@@ -28,7 +28,7 @@
  * "make test".
  */
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__gnu_hurd__)
 #define _GNU_SOURCE		/* MAP_FIXED_NOREPLACE, explicit_bzero ... */
 #endif
 
@@ -58,7 +58,11 @@
 #if defined(OTTO_HAVE_GETENTROPY) && __has_include(<sys/random.h>)
 #include <sys/random.h>		/* getentropy(), where not in unistd.h */
 #endif
-#if defined(__linux__)
+#if defined(OTTO_HAVE_HURD_IO)
+#include <hurd.h>		/* file_name_lookup(), io_read() (#39) */
+#include <hurd/io.h>
+#endif
+#if defined(__linux__) || defined(__GLIBC__)
 #include <sys/auxv.h>
 #endif
 
@@ -130,11 +134,15 @@ static int	otto_mimmutable(void *, size_t);
 static int	otto_seal_off;		/* OTTO FIX (#24) */
 #define mimmutable(addr, len)	otto_mimmutable((addr), (len))
 
-/* Program name for diagnostics. */
+/*
+ * Program name for diagnostics.  OTTO FIX (#40): this and issetugid()
+ * below were chosen for Linux only, so GNU/Hurd, whose glibc has the same
+ * two calls, did not build.
+ */
 static const char *
 otto_progname(void)
 {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__GLIBC__)
 	return program_invocation_short_name;
 #else
 	return getprogname();
@@ -142,8 +150,12 @@ otto_progname(void)
 }
 #define __progname		otto_progname()
 
-/* issetugid(2): Linux has no such call; the kernel reports it via auxv. */
-#if defined(__linux__) && !defined(OTTO_HAVE_ISSETUGID)
+/*
+ * issetugid(2): Linux and GNU/Hurd have no such call; the kernel (on the
+ * Hurd, the exec server) reports it via auxv.
+ */
+#if (defined(__linux__) || defined(__GLIBC__)) && \
+    !defined(OTTO_HAVE_ISSETUGID)
 #define issetugid()		(getauxval(AT_SECURE) != 0)
 #endif
 
@@ -413,6 +425,56 @@ static int otto_forked;		/* this process is a fork child */
 static _Thread_local unsigned char otto_kbuf[256];	/* getentropy()'s most */
 static _Thread_local size_t otto_kleft;		/* unused, at its start */
 
+/*
+ * getentropy(3), n at most 256.
+ *
+ * OTTO FIX (#39): on GNU/Hurd, read the random device directly.  glibc's
+ * getentropy() there reads it with a lock held, which fork children
+ * inherit held when another thread was in it (in the program's own
+ * arc4random(), say), and never reset: the child then hung for good at its
+ * first malloc.  This does what getentropy() does, without the lock: the
+ * same device, looked up and read by the Hurd's own calls.  Not open():
+ * that needs a free file descriptor, and is a cancellation point.  If the
+ * device is not there (a chroot), getentropy() may still have it open from
+ * before.  From obsdmalloc (OBM 28).
+ */
+static int
+otto_entropy(void *buf, size_t n)
+{
+#if defined(OTTO_HAVE_HURD_IO)
+	int saved_errno = errno;
+	file_t dev = file_name_lookup("/dev/urandom", O_RDONLY, 0);
+	char *to = buf;
+	size_t have = 0;
+
+	while (MACH_PORT_VALID(dev) && have < n) {
+		char *p = to + have;
+		mach_msg_type_number_t got = (mach_msg_type_number_t)(n - have);
+		error_t err = io_read(dev, &p, &got, -1, n - have);
+
+		if (err == EINTR)
+			continue;
+		if (err != 0 || got == 0)
+			break;
+		if (p != to + have) {	/* sent as pages of its own */
+			if (got <= n - have)
+				memcpy(to + have, p, got);
+			explicit_bzero(p, got);
+			vm_deallocate(mach_task_self(), (vm_address_t)p, got);
+		}
+		if (got > n - have)
+			break;
+		have += got;
+	}
+	if (MACH_PORT_VALID(dev))
+		mach_port_deallocate(mach_task_self(), dev);
+	errno = saved_errno;
+	if (have == n)
+		return 0;
+#endif
+	return getentropy(buf, n);
+}
+
 /* n bytes from the kernel; -1 if it has none to give */
 static int
 otto_kernel_random(void *buf, size_t n)
@@ -424,7 +486,7 @@ otto_kernel_random(void *buf, size_t n)
 	if (n > sizeof(otto_kbuf))
 		return -1;
 	if (left < n) {
-		if (getentropy(otto_kbuf, sizeof(otto_kbuf)) != 0) {
+		if (otto_entropy(otto_kbuf, sizeof(otto_kbuf)) != 0) {
 			errno = saved_errno;
 			return -1;
 		}
@@ -1551,13 +1613,13 @@ otto_test_set_random(void (*f)(void *, size_t))
 
 /*
  * What fork children draw random bytes from (#37), called directly, and
- * whether that is getentropy(3).
+ * whether that is the kernel's (otto_entropy()).
  */
 void
 otto_test_child_random(void *buf, size_t n)
 {
 #ifdef OTTO_HAVE_GETENTROPY
-	if (getentropy(buf, n) != 0)
+	if (otto_entropy(buf, n) != 0)
 		abort();
 #else
 	OTTO_RANDOM(buf, n);

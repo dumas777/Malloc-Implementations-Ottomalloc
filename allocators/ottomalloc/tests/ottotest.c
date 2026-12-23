@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <time.h>
 #include <pthread.h>
@@ -162,12 +163,18 @@ busy(void *arg)
 	return NULL;
 }
 
-/* exit() while other threads are allocating must still exit cleanly. */
+/*
+ * exit() while other threads are allocating must still exit cleanly: 20
+ * times, or as often as 30 s allow.  Exit takes every pool lock in turn,
+ * which on GNU/Hurd's one CPU took up to 4.5 s.
+ */
 static void
 t_exit_while_busy(void)
 {
+	struct timespec t0, now;
 	int i, status;
 
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
 	for (i = 0; i < 20; i++) {
 		pid_t pid = fork();
 
@@ -184,6 +191,9 @@ t_exit_while_busy(void)
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+		if (now.tv_sec - t0.tv_sec >= 30)
+			break;
 	}
 }
 
@@ -1984,15 +1994,21 @@ t_fork_first_choices(void)
  * fork() while other threads hold malloc locks must not deadlock.  The
  * child runs as many threads as there can be pools, so between them they
  * take every pool lock a spinner might have held at fork time.
+ *
+ * Two spinners per CPU, up to 16: more only slow fork() down, which waits
+ * for each pool lock in turn.  With 16 on GNU/Hurd's one CPU, 6 forks took
+ * 12 s, with 2 all 50 took 2 s.  From obsdmalloc.
  */
 static void
 t_fork_threads(void)
 {
-	enum { SPIN = 16, CHILD = 32 };
-	pthread_t t[SPIN];
-	int i, status;
+	enum { SPIN_MAX = 16, CHILD = 32 };
+	pthread_t t[SPIN_MAX];
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int i, status, spin;
 
-	for (i = 0; i < SPIN; i++)
+	spin = ncpu > 0 && ncpu < SPIN_MAX / 2 ? 2 * (int)ncpu : SPIN_MAX;
+	for (i = 0; i < spin; i++)
 		CHECK(pthread_create(&t[i], NULL, spinner, NULL) == 0);
 	for (i = 0; i < 50; i++) {
 		pid_t pid = fork();
@@ -2015,7 +2031,7 @@ t_fork_threads(void)
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	}
 	stop_spinning = 1;
-	for (i = 0; i < SPIN; i++)
+	for (i = 0; i < spin; i++)
 		pthread_join(t[i], NULL);
 }
 
@@ -2026,10 +2042,10 @@ t_fork_threads(void)
  * and skips it only while the child has one thread.  From obsdmalloc
  * (OBM 27).
  *
- * GNU/Hurd's glibc does the same to the source of all random bytes, its
- * getrandom(): nothing the library could call works in such a child.  So
- * after a failure, and only then, see whether that source, called without
- * the library, hangs too.
+ * GNU/Hurd's glibc does the same to its getentropy(), which the library
+ * reads around (#39).  Where the library has nothing better than a source
+ * that hangs, the test says so instead: after a failure, and only then,
+ * see whether that source, called without the library, hangs too.
  */
 static void *
 arc4_spinner(void *arg)
@@ -2053,6 +2069,31 @@ child_random_once(void *arg)
 	return NULL;
 }
 
+/*
+ * Wait for a fork child; after secs seconds, kill it and return 1.  Not
+ * the child's own alarm(): on GNU/Hurd, a child stuck in getentropy() does
+ * not die of it.
+ */
+static int
+child_stuck(pid_t pid, int *status, int secs)
+{
+	struct timespec t0, t, ms10 = { 0, 10000000 };
+	pid_t r;
+
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	while ((r = waitpid(pid, status, WNOHANG)) == 0) {
+		CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+		if (t.tv_sec - t0.tv_sec > secs) {
+			(void)kill(pid, SIGKILL);
+			CHECK(waitpid(pid, status, 0) == pid);
+			return 1;
+		}
+		nanosleep(&ms10, NULL);
+	}
+	CHECK(r == pid);
+	return 0;
+}
+
 static int
 child_random_hangs(void)
 {
@@ -2064,25 +2105,24 @@ child_random_hangs(void)
 
 		CHECK(pid >= 0);
 		if (pid == 0) {
-			alarm(2);
 			if (pthread_create(&c, NULL, child_random_once,
 			    NULL) != 0)
 				_exit(3);
 			pthread_join(c, NULL);
 			_exit(0);
 		}
-		CHECK(waitpid(pid, &status, 0) == pid);
-		if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
+		if (child_stuck(pid, &status, 3))
 			return 1;
 	}
 	return 0;
 }
 
 static void
-t_fork_libc_random(void)
+fork_libc_random(int nofile)
 {
 	pthread_t t[2], c;
-	int i, status;
+	struct rlimit rl;
+	int i, n, status;
 
 	otto_free(otto_malloc(1));	/* set up before the fork */
 	for (i = 0; i < 2; i++)
@@ -2093,15 +2133,24 @@ t_fork_libc_random(void)
 
 		CHECK(pid >= 0);
 		if (pid == 0) {
-			alarm(10);
+			if (nofile) {
+				/* a low limit, then use it up: GNU/Hurd's
+				 * alone does not stop open() */
+				if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+					_exit(4);
+				rl.rlim_cur = 64;
+				if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+					_exit(5);
+				for (n = 0; open("/dev/null", O_RDONLY) != -1;)
+					if (++n > 100000)
+						_exit(6);
+			}
 			if (pthread_create(&c, NULL, child_worker, NULL) != 0)
 				_exit(3);
 			pthread_join(c, NULL);
 			_exit(0);
 		}
-		CHECK(waitpid(pid, &status, 0) == pid);
-		if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
-		    child_random_hangs())
+		if (child_stuck(pid, &status, 10) && child_random_hangs())
 			skip(otto_test_kernel_random() ?
 			    "known system bug: getentropy() hangs after fork, "
 			    "without ottomalloc too" :
@@ -2113,6 +2162,22 @@ t_fork_libc_random(void)
 	stop_spinning = 1;
 	for (i = 0; i < 2; i++)
 		pthread_join(t[i], NULL);
+}
+
+static void
+t_fork_libc_random(void)
+{
+	fork_libc_random(0);
+}
+
+/*
+ * OTTO FIX (#39): the same in a child that can open no file.  The way
+ * around GNU/Hurd's getentropy() must not need a file descriptor.
+ */
+static void
+t_fork_libc_random_nofile(void)
+{
+	fork_libc_random(1);
 }
 
 /*
@@ -2720,6 +2785,8 @@ static const struct test tests[] = {
 	{ "threads_cross_free",	t_threads_cross_free,	NULL,	E_OK, NULL },
 	{ "fork_threads",	t_fork_threads,		NULL,	E_OK, NULL },
 	{ "fork_libc_random",	t_fork_libc_random,	NULL,	E_OK, NULL },
+	{ "fork_libc_random_nofile", t_fork_libc_random_nofile, NULL, E_OK,
+	    NULL },
 	{ "fork_child_random",	t_fork_child_random,	NULL,	E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
 	{ "uniform_small_bounds", t_uniform_small_bounds, NULL,	E_OK, NULL },

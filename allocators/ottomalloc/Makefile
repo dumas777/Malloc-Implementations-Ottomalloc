@@ -20,6 +20,16 @@ NM ?=		nm
 PREFIX ?=	/usr/local
 OTTO_PAGE_SHIFT != sh ./pageshift.sh
 OTTO_WRONG_SHIFT != sh ./pageshift.sh wrong
+# The test program built for larger pages must also be linked for them,
+# where the linker takes -z max-page-size.  Otherwise a data segment that
+# is aligned to more than a page can stop the system's loader before the
+# library can say anything: GNU/Hurd kills any such program, with or
+# without ottomalloc.  From obsdmalloc.  (HARDEN_LDFLAGS's probe, below,
+# uses the same output file and cleans it up.)
+OTTO_WRONG_LDFLAGS != s=$(OTTO_WRONG_SHIFT); [ "$$s" -gt 12 ] && \
+		f="-Wl,-z,max-page-size=$$((1 << s))" && \
+		echo 'int main(void) { return 0; }' | $(CC) $(LDFLAGS) $$f \
+		-x c -o otto_ldprobe.out - >/dev/null 2>&1 && echo "$$f"
 # A C library without arc4random(3) (musl, glibc before 2.36): build
 # arc4random-musl (github.com/dumas777/Arc4random-OpenBSDport) and set ARC4RANDOM
 # to its directory, e.g. make test ARC4RANDOM=$$HOME/arc4random-musl.  Its
@@ -40,6 +50,17 @@ ENTROPY_CFLAGS != printf '%s\n' '\#define _GNU_SOURCE' '\#include <unistd.h>' \
 		    $(CC) -Werror=implicit-function-declaration -x c \
 		    -o otto_entprobe.out - >/dev/null 2>&1 && \
 		    echo -DOTTO_HAVE_GETENTROPY; rm -f otto_entprobe.out
+# GNU/Hurd's own calls to read a device: getentropy() there may hang in a
+# fork child (OTTO FIX #39).
+HURD_CFLAGS !=	printf '%s\n' '\#define _GNU_SOURCE' '\#include <hurd.h>' \
+		    '\#include <hurd/io.h>' '\#include <fcntl.h>' \
+		    'int main(void) { char b[4], *p = b;' \
+		    'mach_msg_type_number_t n = 4; return io_read(' \
+		    'file_name_lookup("/dev/urandom", O_RDONLY, 0),' \
+		    '&p, &n, -1, 4) != 0; }' | \
+		    $(CC) -Werror=implicit-function-declaration -x c \
+		    -o otto_hurdprobe.out - >/dev/null 2>&1 && \
+		    echo -DOTTO_HAVE_HURD_IO; rm -f otto_hurdprobe.out
 # malloc.c includes <sys/queue.h>, which musl lacks: then compat/queue has
 # the LIST_* macros it uses.
 QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
@@ -47,8 +68,8 @@ QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
 # malloc.c type-puns pointers (*(uintptr_t *)&p), hence no strict aliasing.
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
-		-Icompat $(QUEUE_CFLAGS) $(ENTROPY_CFLAGS) $(A4_CFLAGS) \
-		$(HARDEN_CFLAGS)
+		-Icompat $(QUEUE_CFLAGS) $(ENTROPY_CFLAGS) $(HURD_CFLAGS) \
+		$(A4_CFLAGS) $(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
 HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
@@ -160,8 +181,8 @@ tests/conf_test: tests/conf_test.c tests/ottomalloc_conf.o
 	    tests/conf_test.c tests/ottomalloc_conf.o $(LIBS)
 
 tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
-	$(CC) $(CFLAGS) -Wall -o $@ tests/pagesize_test.c \
-	    tests/ottomalloc_wrongpage.o $(LIBS)
+	$(CC) $(CFLAGS) $(OTTO_WRONG_LDFLAGS) -Wall -o $@ \
+	    tests/pagesize_test.c tests/ottomalloc_wrongpage.o $(LIBS)
 
 # The library again, with every uninitialised local filled with a garbage
 # pattern, so reads of uninitialised variables misbehave reliably.  Option
@@ -358,6 +379,7 @@ clean:
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
+	    otto_hurdprobe.out \
 	    otto_exports.map otto_ldprobe.map tests/libotto_leak.so \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
