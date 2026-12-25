@@ -86,6 +86,12 @@ Special thanks to:
 - **[Emery Berger](http://www.cs.umass.edu/~emery)**, whose [Malloc-Implementations](https://github.com/emeryberger/Malloc-Implementations) collection this fork started from, including the original ottomalloc port.
 - **Otto Moerbeek**, who wrote most of OpenBSD's malloc, the allocator this library packages (hence the name). The other copyright holders named in `malloc.c` contributed too: Matthew Dempsky, Damien Miller, and Poul-Henning Kamp, whose phkmalloc it grew out of.
 
+## License
+
+ISC, the license of the OpenBSD code it is built from: see [LICENSE](LICENSE). One file has other terms, stated at its top: [`compat/queue/sys/queue.h`](allocators/ottomalloc/compat/queue/sys/queue.h), the list macros used where the C library has no `<sys/queue.h>`, is under the University of California's 3-clause BSD license.
+
+The license covers the files in this repository now. The other allocators in its git history, from the collection it was forked from, have their own terms.
+
 ## History
 
 This repository is a fork of [emeryberger/Malloc-Implementations](https://github.com/emeryberger/Malloc-Implementations), trimmed to ottomalloc. The previous 2010-era port (OpenBSD `malloc.c` rev 1.124) and its security fixes are tagged `ottomalloc-2010-fixed`.
