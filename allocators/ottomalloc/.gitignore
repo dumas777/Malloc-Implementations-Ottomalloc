@@ -30,3 +30,6 @@ crash-*
 otto_hurdprobe.out
 /otto_exports.map
 /otto_ldprobe.map
+/otto_exports.sym
+/otto_ldprobe.sym
+/tests/ottotest.noaslr

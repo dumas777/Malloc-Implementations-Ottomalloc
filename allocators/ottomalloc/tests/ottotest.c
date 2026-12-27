@@ -35,6 +35,7 @@
 #endif
 
 #include "../ottomalloc.h"
+#include "no_core.h"
 
 /* test hooks, in the test builds only (-DOTTO_TEST_HOOKS) */
 uint32_t otto_test_uniform(uint32_t);
@@ -73,6 +74,19 @@ skip(const char *why)
 	exit(SKIP_STATUS);
 }
 
+/*
+ * n of 4096 bytes: the same part of a real page.  Sizes that mean "a
+ * chunk", "a large block" or "n pages" must come from the page size, never
+ * from 4096: with 64K pages 5000 bytes is a small chunk and 64 KiB one
+ * page, so some tests failed and others passed without reaching the code
+ * they are for.  From obsdmalloc.
+ */
+static size_t
+scaled(size_t n)
+{
+	return n * ((size_t)sysconf(_SC_PAGESIZE) / 4096);
+}
+
 static void
 fill(unsigned char *p, size_t n, unsigned seed)
 {
@@ -105,7 +119,7 @@ t_bigcache_tiny(void)
 	int i;
 
 	for (i = 0; i < 200; i++) {
-		size_t sz = (size_t)(33 + i % 400) * 4096;
+		size_t sz = scaled((size_t)(33 + i % 400) * 4096);
 		char *p = otto_malloc(sz), *q = otto_malloc(sz / 2);
 
 		CHECK(p != NULL && q != NULL);
@@ -394,12 +408,12 @@ static void
 t_realloc_no_clobber(void)
 {
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	size_t sz = 64 * 1024, i;
+	size_t sz = 16 * pg, i;		/* single pages come in batches */
 	unsigned char *p = NULL, *s = MAP_FAILED;
 	int try;
 
 	/*
-	 * Get a sentinel page mapped directly after a fresh 64 KiB block.
+	 * Get a sentinel page mapped directly after a fresh 16-page block.
 	 * Depending on how the kernel lays out mappings, either map the
 	 * sentinel at the block's end, or map it first and hope the next
 	 * block lands right below it.  Failed attempts stay allocated so
@@ -441,7 +455,7 @@ t_realloc_no_clobber(void)
 static void
 t_realloc_grows_in_place(void)
 {
-	size_t sz = 64 * 1024;
+	size_t sz = 16 * (size_t)sysconf(_SC_PAGESIZE);
 	int try;
 
 	(void)otto_malloc(1);	/* allocator metadata exists from here on */
@@ -461,7 +475,7 @@ t_realloc_grows_in_place(void)
 		p = otto_malloc(sz);
 		CHECK(p != NULL);
 		munmap(r + 2 * sz, sz);
-		/* is the next 64 KiB free?  probe by mapping it, then undo */
+		/* are the pages after it free?  probe by mapping, then undo */
 		q = map_at(p + sz, sz);
 		if (q == MAP_FAILED)
 			continue;	/* occupied; leak p and try again */
@@ -673,6 +687,7 @@ static void
 t_signal_reentry(void)
 {
 	struct itimerval it = { { 0, 10000 }, { 0, 10000 } };
+	struct sigaction sa;
 	sig_atomic_t seen = 0;
 	unsigned long i;
 	int ticker = 0;
@@ -684,8 +699,15 @@ t_signal_reentry(void)
 	 * sometimes stopped the timer after one or two signals.  No kernel
 	 * sends SIGPROF more often than its clock ticks anyway.
 	 * OTTO_TEST_REENTRY_TICKER=1 uses the thread anyway, so that it is
-	 * tested where ITIMER_PROF works too (signal_reentry_ticker). */
-	signal(SIGPROF, reenter);
+	 * tested where ITIMER_PROF works too (signal_reentry_ticker).
+	 * sigaction(), not signal(): illumos' and Solaris' signal() resets
+	 * the handler after one signal, so when the first SIGPROF landed
+	 * outside malloc, the second killed the test (obsdmalloc: 1 to 2
+	 * runs in 100 on OpenIndiana). */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = reenter;
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(SIGPROF, &sa, NULL) == 0);
 	if (getenv("OTTO_TEST_REENTRY_TICKER") != NULL ||
 	    setitimer(ITIMER_PROF, &it, NULL) != 0) {
 		sigset_t set;
@@ -711,6 +733,29 @@ t_signal_reentry(void)
 	fprintf(stderr, "%d signals, none re-entered malloc\n",
 	    (int)reenter_signals);
 	CHECK(0);
+}
+
+/*
+ * signal_reentry at the exact moment that needs the library's own record
+ * of the locks a thread holds (OTTO FIX #8): the pool's lock is held, and
+ * upstream's check (d->active) does not know yet.  Without that record,
+ * Linux's mutexes deadlock here (hence the short alarm), and those that
+ * refuse a second lock (EDEADLK: the BSDs, Solaris, illumos) let the
+ * second call into the pool.  signal_reentry hits this moment only by
+ * chance.  From obsdmalloc.
+ */
+static void
+t_lock_reentry(void)
+{
+	int i, n;
+
+	otto_free(otto_malloc(1));
+	n = otto_test_pool_count();
+	CHECK(n > 1);
+	alarm(5);
+	for (i = 1; i < n; i++)	/* whichever pool this thread uses */
+		otto_malloc_lock(i);
+	otto_free(otto_malloc(1));
 }
 
 static void
@@ -850,18 +895,39 @@ aligned_overflow(size_t al, size_t sz)
 	otto_free(p);
 }
 
-static void t_aligned_canary_64_3000(void) { aligned_overflow(64, 3000); }
-static void t_aligned_canary_4096_100(void) { aligned_overflow(4096, 100); }
-static void t_aligned_canary_4096_2100(void) { aligned_overflow(4096, 2100); }
-static void t_aligned_canary_8192_100(void) { aligned_overflow(8192, 100); }
+/* named after their sizes with 4K pages */
+static void
+t_aligned_canary_64_3000(void)
+{
+	aligned_overflow(64, scaled(3000));
+}
+
+static void
+t_aligned_canary_4096_100(void)
+{
+	aligned_overflow(scaled(4096), 100);
+}
+
+static void
+t_aligned_canary_4096_2100(void)
+{
+	aligned_overflow(scaled(4096), scaled(2100));
+}
+
+static void
+t_aligned_canary_8192_100(void)
+{
+	aligned_overflow(scaled(8192), 100);
+}
 
 /* ... and their true size is used everywhere, with canaries on or off. */
 static void
 t_aligned_canary_sizes(void)
 {
-	static const size_t cases[][2] = {	/* alignment, size */
-		{ 64, 3000 }, { 4096, 100 }, { 4096, 2100 }, { 8192, 100 },
-		{ 4096, 0 }, { 65536, 4000 },
+	const size_t cases[][2] = {		/* alignment, size */
+		{ 64, scaled(3000) }, { scaled(4096), 100 },
+		{ scaled(4096), scaled(2100) }, { scaled(8192), 100 },
+		{ scaled(4096), 0 }, { scaled(65536), scaled(4000) },
 	};
 	const char *o = getenv("OTTO_MALLOC_OPTIONS");
 	size_t i;
@@ -877,7 +943,7 @@ t_aligned_canary_sizes(void)
 			CHECK(otto_malloc_usable_size(p) >= sz);
 		memset(p, 0x33, otto_malloc_usable_size(p));	/* all usable */
 		fill(p, sz, 6);
-		q = otto_realloc(p, sz + 5000);		/* grows */
+		q = otto_realloc(p, sz + scaled(5000));	/* grows */
 		CHECK(q != NULL && check_fill(q, sz, 6));
 		otto_free(q);
 
@@ -907,9 +973,10 @@ static void
 t_aligned_canary_recalloc_big(void)
 {
 	char *p = NULL;
+	size_t sz = scaled(3000);
 
-	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
-	(void)otto_recallocarray(p, 3001, 4000, 1);
+	CHECK(otto_posix_memalign((void **)&p, 64, sz) == 0);
+	(void)otto_recallocarray(p, sz + 1, scaled(4000), 1);
 }
 
 /* realloc() moving the block copies the request, not its canary */
@@ -917,13 +984,13 @@ static void
 t_aligned_canary_realloc_no_leak(void)
 {
 	unsigned char *p = NULL, *q;
-	size_t i;
+	size_t sz = scaled(3000), i;
 
-	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
-	memset(p, 0, 3000);
-	q = otto_realloc(p, 20000);		/* a new block */
+	CHECK(otto_posix_memalign((void **)&p, 64, sz) == 0);
+	memset(p, 0, sz);
+	q = otto_realloc(p, scaled(20000));	/* a new block */
 	CHECK(q != NULL);
-	for (i = 3000; i < 3032; i++)
+	for (i = sz; i < sz + 32; i++)
 		CHECK(q[i] == 0 || q[i] == 0xdb || q[i] == 0xdf);
 	otto_free(q);
 }
@@ -933,9 +1000,10 @@ static void
 t_aligned_canary_freezero_big(void)
 {
 	char *p = NULL;
+	size_t sz = scaled(3000);
 
-	CHECK(otto_posix_memalign((void **)&p, 64, 3000) == 0);
-	otto_freezero(p, 3001);
+	CHECK(otto_posix_memalign((void **)&p, 64, sz) == 0);
+	otto_freezero(p, sz + 1);
 }
 
 /* The misuse checks that remain: an old size larger than the block ... */
@@ -951,9 +1019,10 @@ t_recallocarray_oldsize_too_big(void)
 static void
 t_recallocarray_oldsize_too_small(void)
 {
-	char *p = otto_malloc(100000);
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	char *p = otto_malloc(25 * pg);	/* many pages, a guard page or not */
 
-	(void)otto_recallocarray(p, 100, 300000, 1);
+	(void)otto_recallocarray(p, 100, 75 * pg, 1);
 }
 
 /*
@@ -1112,8 +1181,8 @@ t_usable_size_aligned(void)
 {
 	void *p = NULL;
 
-	CHECK(otto_posix_memalign(&p, 8192, 3000) == 0);
-	CHECK(otto_malloc_usable_size(p) >= 3000);
+	CHECK(otto_posix_memalign(&p, scaled(8192), scaled(3000)) == 0);
+	CHECK(otto_malloc_usable_size(p) >= scaled(3000));
 	memset(p, 0, otto_malloc_usable_size(p));
 	otto_free(p);
 }
@@ -1274,9 +1343,9 @@ t_realloc_large_interior_shrink(void)
 static void
 t_realloc_large_interior_moved(void)
 {
-	char *p = otto_malloc(3000);		/* moved to the page's end */
+	char *p = otto_malloc(scaled(3000));	/* moved to the page's end */
 
-	(void)otto_realloc(p + 16, 3500);
+	(void)otto_realloc(p + 16, scaled(3500));
 }
 
 /*
@@ -1461,7 +1530,7 @@ static void
 t_free_moved_interior(void)
 {
 	/* between half a page and a page: shifted towards the page end */
-	char *p = otto_malloc(3000);
+	char *p = otto_malloc(scaled(3000));
 
 	otto_free(p - 16);
 }
@@ -1493,9 +1562,10 @@ t_overflow_canary(void)
 static void
 t_overflow_canary_large(void)
 {
-	char *p = otto_malloc(5000);
+	size_t sz = scaled(5000);
+	char *p = otto_malloc(sz);
 
-	p[5000] ^= 0xff;	/* always differs from the canary */
+	p[sz] ^= 0xff;		/* always differs from the canary */
 	otto_free(p);
 }
 
@@ -1534,7 +1604,7 @@ t_canary_copy_small(void)
 static void
 t_canary_copy_large(void)
 {
-	canary_copy(5000);
+	canary_copy(scaled(5000));
 }
 
 /*
@@ -1577,14 +1647,15 @@ t_realloc_no_canary_leak(void)
 static void
 t_realloc_no_canary_leak_large(void)
 {
+	size_t n = (size_t)sysconf(_SC_PAGESIZE) + 900;
 	int i;
 
 	for (i = 0; i < 50; i++) {
-		unsigned char *a = otto_malloc(5000), *b;
+		unsigned char *a = otto_malloc(n), *b;
 
-		memset(a, 0, 5000);
-		b = otto_realloc(a, 6000);		/* same two pages */
-		CHECK(b != NULL && no_canary_bytes(b, 5000, 6000));
+		memset(a, 0, n);
+		b = otto_realloc(a, n + 1000);		/* same two pages */
+		CHECK(b != NULL && no_canary_bytes(b, n, n + 1000));
 		otto_free(b);
 	}
 }
@@ -1593,7 +1664,8 @@ t_realloc_no_canary_leak_large(void)
 static void
 t_realloc_no_canary_leak_grow(void)
 {
-	size_t sz = 64 * 1024, n = sz - 100;
+	/* more than one page: a smaller block is moved to its page's end */
+	size_t sz = 16 * (size_t)sysconf(_SC_PAGESIZE), n = sz - 100;
 	int try;
 
 	(void)otto_malloc(1);
@@ -2635,6 +2707,8 @@ static const struct test tests[] = {
 	    "recursive call" },
 	{ "signal_reentry_ticker", t_signal_reentry, "OTTO_TEST_REENTRY_TICKER=1",
 	    E_ABORT, "recursive call" },
+	{ "lock_reentry",	t_lock_reentry,		NULL,	E_ABORT,
+	    "recursive call" },
 	{ "recallocarray",	t_recallocarray,	NULL,	E_OK, NULL },
 	{ "recallocarray_memalign", t_recallocarray_memalign, NULL, E_OK, NULL },
 	{ "recallocarray_memalign_C", t_recallocarray_memalign, OPT("C"),
@@ -2903,7 +2977,8 @@ run_one(const char *self, const struct test *t)
 int
 main(int argc, char *argv[])
 {
-	size_t i;
+	size_t i, ran = 0;
+	int j, only;
 
 	if (argc == 2 && strcmp(argv[1], "-l") == 0) {
 		for (i = 0; i < NTESTS; i++)
@@ -2914,9 +2989,8 @@ main(int argc, char *argv[])
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
 				/* core dumps from expected aborts are noise */
-				struct rlimit rl = { 0, 0 };
-
-				setrlimit(RLIMIT_CORE, &rl);
+				if (strcmp(argv[1], "conceal_nodump") != 0)
+					no_core();	/* it reads /proc/self */
 				alarm(TIMEOUT_SECS);
 				tests[i].fn();
 				return 0;
@@ -2927,9 +3001,26 @@ main(int argc, char *argv[])
 
 	unsetenv("OTTO_MALLOC_OPTIONS");
 	unsetenv("MALLOC_OPTIONS");
-	for (i = 0; i < NTESTS; i++)
+	/* -t name ...: only these, still checked against the table */
+	only = argc > 2 && strcmp(argv[1], "-t") == 0;
+	for (j = 2; only && j < argc; j++) {
+		for (i = 0; i < NTESTS && strcmp(argv[j], tests[i].name) != 0; )
+			i++;
+		if (i == NTESTS) {	/* or a typo would pass */
+			fprintf(stderr, "unknown test: %s\n", argv[j]);
+			return 2;
+		}
+	}
+	for (i = 0; i < NTESTS; i++) {
+		for (j = 2; only && j < argc; j++)
+			if (strcmp(argv[j], tests[i].name) == 0)
+				break;
+		if (only && j == argc)
+			continue;
+		ran++;
 		if (!run_one(argv[0], &tests[i]))
 			failures++;
-	printf("\n%zu tests, %d failed\n", NTESTS, failures);
+	}
+	printf("\n%zu tests, %d failed\n", ran, failures);
 	return failures != 0;
 }

@@ -95,15 +95,24 @@ HARDEN_LINK !=	case "$(HARDEN_CFLAGS)" in *-fstack-protector-strong*) \
 		    rm -f otto_ldprobe.o otto_ldprobe.out;; esac
 LIBS =		-lpthread $(A4_LIBS) $(HARDEN_LINK)
 # The shared library's version script (otto_exports.map, below): GNU ld
-# and lld take it as is, Solaris ld only with -z gnu-version-script-compat.
-# Where neither works, the exports rest on visibility alone.
+# and lld take it as is, Solaris ld only with -z gnu-version-script-compat,
+# illumos ld (which has neither) as a mapfile with -M: its old mapfile
+# syntax is the same text.  Mach-O linkers (Darwin's ld and ld64.lld) take
+# none of these, but a plain list of symbols (otto_exports.sym, below).
+# Last, and tried with a real list: GNU ld reads that option as -e and a
+# file to link.  Where none works, the exports rest on visibility alone.
+# From obsdmalloc.
 OTTO_EXPORT_LDFLAGS != echo '{ global: otto_x; local: *; };' > otto_ldprobe.map; \
-		for f in '' -Wl,-z,gnu-version-script-compat; do \
-		    echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f \
-		    -Wl,--version-script=otto_ldprobe.map -x c \
+		echo _otto_x > otto_ldprobe.sym; \
+		for f in -Wl,--version-script= \
+		    '-Wl,-z,gnu-version-script-compat -Wl,--version-script=' \
+		    -Wl,-M, -Wl,-exported_symbols_list,; do \
+		    case $$f in *symbols_list*) x=sym;; *) x=map;; esac; \
+		    echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC \
+		    $${f}otto_ldprobe.$$x -x c \
 		    -o otto_ldprobe.out - >/dev/null 2>&1 && \
-		    { echo "$$f -Wl,--version-script=otto_exports.map"; break; }; \
-		done; rm -f otto_ldprobe.map otto_ldprobe.out
+		    { echo "$${f}otto_exports.$$x"; break; }; \
+		done; rm -f otto_ldprobe.map otto_ldprobe.sym otto_ldprobe.out
 
 SRCS =		ottomalloc.c openbsd/malloc.c compat/thread_private.h \
 		compat/queue/sys/queue.h \
@@ -119,7 +128,7 @@ libottomalloc.a: ottomalloc.o
 	rm -f $@
 	$(AR) rcs $@ ottomalloc.o
 
-libottomalloc.so: ottomalloc.o otto_exports.map
+libottomalloc.so: ottomalloc.o otto_exports.map otto_exports.sym
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
 	    -shared -o $@ ottomalloc.o $(LIBS)
 
@@ -136,6 +145,9 @@ otto_exports.map: Makefile
 	{ echo '{'; echo '  global:'; \
 	  for s in $(OTTO_API); do echo "    $$s;"; done; \
 	  echo '  local: *;'; echo '};'; } > $@
+# the same for Mach-O, where C names have a leading underscore
+otto_exports.sym: Makefile
+	for s in $(OTTO_API); do echo "_$$s"; done > $@
 
 install: all
 	install -d -m 755 $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
@@ -149,7 +161,9 @@ TEST_CONF =	tests/ottotest.conf
 # The unit tests read no options file: they expect the defaults, and a
 # machine's /etc/ottomalloc.conf (CFGSU, say) made three of them fail.  A
 # path that cannot exist (/dev/null is not a directory).  -U first, so a
-# -D in CPPFLAGS cannot win.
+# -D in CPPFLAGS cannot win.  The fuzzers, the replays and static_test
+# too (tests/check_noconf.sh): the file's options were added to every set
+# in FUZZ_OPTS, unseen.  From obsdmalloc.
 TEST_NOCONF =	-UOTTO_MALLOC_CONF \
 		-DOTTO_MALLOC_CONF='"/dev/null/ottomalloc.conf"'
 
@@ -168,15 +182,15 @@ tests/ottomalloc_hooks.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_TEST_HOOKS \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
-tests/ottotest: tests/ottotest.c tests/ottomalloc_hooks.o
+tests/ottotest: tests/ottotest.c tests/no_core.h tests/ottomalloc_hooks.o
 	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hooks.o \
 	    $(LIBS)
 
-tests/opts_global: tests/opts_global.c ottomalloc.o
+tests/opts_global: tests/opts_global.c tests/no_core.h ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/opts_global.c ottomalloc.o $(LIBS)
 
-tests/conf_test: tests/conf_test.c tests/ottomalloc_conf.o
+tests/conf_test: tests/conf_test.c tests/no_core.h tests/ottomalloc_conf.o
 	$(CC) $(CFLAGS) -Wall -DOTTO_MALLOC_CONF='"$(TEST_CONF)"' -o $@ \
 	    tests/conf_test.c tests/ottomalloc_conf.o $(LIBS)
 
@@ -186,20 +200,22 @@ tests/pagesize_test: tests/pagesize_test.c tests/ottomalloc_wrongpage.o
 
 # The library again, with every uninitialised local filled with a garbage
 # pattern, so reads of uninitialised variables misbehave reliably.  Option
-# M's search also stops at 2^46 there, so on x86_64 the kernel maps above
+# M's search also stops at 2^45 there, so on x86_64 (47-bit) and ppc64
+# with 4K pages (46-bit: mappings just under 2^46) the kernel maps above
 # it, as 48-bit aarch64 kernels do above the normal 2^47 (OTTO FIX #23).
 # Compilers without the flag (gcc before 12, DragonFly's 8.3) still build
-# it, for the 2^46 cap; make test then says the pattern is missing.
+# it, for the 2^45 cap; make test then says the pattern is missing.
 PATTERN_CFLAGS != echo 'int otto_probe;' | $(CC) -ftrivial-auto-var-init=pattern \
 		-x c -c -o otto_probe.o - >/dev/null 2>&1 && \
 		echo -ftrivial-auto-var-init=pattern; rm -f otto_probe.o
 tests/ottomalloc_pattern.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) $(PATTERN_CFLAGS) \
-	    -DOTTO_VA_MAX_SHIFT=46 \
+	    -DOTTO_VA_MAX_SHIFT=45 \
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
-tests/ottotest_pattern: tests/ottotest.c tests/ottomalloc_pattern.o
+tests/ottotest_pattern: tests/ottotest.c tests/no_core.h \
+	    tests/ottomalloc_pattern.o
 	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
 	    tests/ottomalloc_pattern.o \
 	    $(LIBS)
@@ -211,7 +227,8 @@ tests/ottomalloc_hintonly.o: $(SRCS)
 	    -UOTTO_HAVE_GETENTROPY -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
-tests/ottotest_hintonly: tests/ottotest.c tests/ottomalloc_hintonly.o
+tests/ottotest_hintonly: tests/ottotest.c tests/no_core.h \
+	    tests/ottomalloc_hintonly.o
 	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hintonly.o $(LIBS)
 
@@ -226,7 +243,7 @@ tests/suid tests/suid_check: tests/suid.c ottomalloc.o
 # Linked as libottomalloc.so is, plus an object that exports a symbol of
 # its own, as a toolchain's start-up objects can: check_exports must not
 # see it.
-tests/libotto_leak.so: ottomalloc.o otto_exports.map
+tests/libotto_leak.so: ottomalloc.o otto_exports.map otto_exports.sym
 	echo 'int otto_export_leak = 1;' | $(CC) $(CFLAGS) -fPIC -x c -c - \
 	    -o tests/export_leak.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
@@ -251,10 +268,21 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	run ottotest ./tests/ottotest; \
 	if [ -n "$(PATTERN_CFLAGS)" ]; then \
 	echo "--- again, uninitialised locals filled with a pattern"; else \
-	echo "--- again, with the 2^46 cap only: $(CC) has no -ftrivial-auto-var-init"; fi; \
+	echo "--- again, with the 2^45 cap only: $(CC) has no -ftrivial-auto-var-init"; fi; \
 	run pattern ./tests/ottotest_pattern; \
 	echo "--- again, as if mmap could not refuse to replace a mapping"; \
 	run hintonly ./tests/ottotest_hintonly; \
+	if sh tests/noaslr.sh true; then \
+	    echo "--- option M again, without address randomisation"; \
+	    run noaslr sh tests/noaslr.sh ./tests/ottotest \
+	        -t randmap_range mmap_scattered; \
+	else \
+	    echo "--- address randomisation cannot be turned off here: run" \
+	        "without it skipped"; \
+	fi; \
+	if ./tests/ottotest -t randmap_range no_such_test >/dev/null 2>&1; then \
+	    printf '%-24s FAIL (it passed)\n' runner_unknown_name; rc=1; else \
+	    printf '%-24s ok\n' runner_unknown_name; fi; \
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
@@ -284,13 +312,16 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	echo "static_test: a static program from $(CC) does not run here" \
 	    "(GNU/Hurd with clang: killed at once, whatever the malloc); skipped"; \
 	elif $(CC) $(CFLAGS) -Wall $$early -static -o tests/static_test \
-	    tests/static_test.c ottomalloc.o $(LIBS) > tests/log-static-link.txt 2>&1; \
+	    tests/static_test.c tests/ottomalloc_hooks.o $(LIBS) > tests/log-static-link.txt 2>&1; \
 	then run static ./tests/static_test; else \
 	echo "static_test: $(CC) cannot link a static program here; skipped" \
 	    "(tests/log-static-link.txt)"; fi; \
 	$(MAKE) tests/fuzz_ops >/dev/null 2>&1 || \
 	    echo "replay: no sanitizer runtime to link tests/fuzz_ops with"; \
 	sh tests/replay.sh tests/fuzz_ops tests/fuzz_ops_plain || rc=1; \
+	sh tests/check_noconf.sh tests/ottotest tests/ottotest_pattern \
+	    tests/ottotest_hintonly tests/fuzz_ops tests/fuzz_ops_plain \
+	    tests/static_test || rc=1; \
 	exit $$rc
 
 # --- fuzzing -------------------------------------------------------------
@@ -317,8 +348,8 @@ FUZZ_M_SECS =	20
 FUZZ_OPTS =	none C F G J JJ S R U CFGJ "<<<<<<" ">>>>" "++++" "--"
 
 tests/ottomalloc_san.o: $(SRCS)
-	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OTTO_CFLAGS) -U_FORTIFY_SOURCE \
-	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) \
+	    -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
 tests/fuzz_ops: tests/fuzz_ops.c tests/ottomalloc_san.o
 	$(CC) -O1 -g $(SAN) -Wall -o $@ tests/fuzz_ops.c \
@@ -327,10 +358,12 @@ tests/fuzz_ops: tests/fuzz_ops.c tests/ottomalloc_san.o
 # Without sanitizers, for the replays where the sanitizer build cannot run
 # at all (FreeBSD's gcc ASan refuses a system with ASLR on) or cannot be
 # linked (DragonFly's gcc has no sanitizer runtime).
-tests/fuzz_ops_plain: tests/fuzz_ops.c ottomalloc.o
-	$(CC) $(CFLAGS) -Wall -o $@ tests/fuzz_ops.c ottomalloc.o $(LIBS)
+tests/fuzz_ops_plain: tests/fuzz_ops.c tests/ottomalloc_hooks.o
+	$(CC) $(CFLAGS) -Wall -o $@ tests/fuzz_ops.c tests/ottomalloc_hooks.o \
+	    $(LIBS)
 
 fuzz: tests/fuzz_ops
+	@sh tests/check_noconf.sh tests/fuzz_ops
 	@rc=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
 	    for j in 1 4; do \
@@ -343,8 +376,8 @@ fuzz: tests/fuzz_ops
 # Data races: the threaded fuzz driver under ThreadSanitizer (clang or gcc);
 # TSan exits non-zero on any report.
 tests/fuzz_ops_tsan: tests/fuzz_ops.c $(SRCS)
-	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OTTO_CFLAGS) -U_FORTIFY_SOURCE \
-	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -o $@ tests/fuzz_ops.c \
+	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) \
+	    -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -o $@ tests/fuzz_ops.c \
 	    ottomalloc.c $(LIBS)
 
 # Option M (random placement) only for FUZZ_M_SECS: TSan maps shadow
@@ -356,19 +389,21 @@ tests/fuzz_ops_tsan: tests/fuzz_ops.c $(SRCS)
 # in OTTO_MALLOC_OPTIONS apply to both parts (M where they turn it on).
 # Where M is off by default (GNU/Hurd, NetBSD), both parts run under m.
 tsan: tests/fuzz_ops_tsan
+	@sh tests/check_noconf.sh tests/fuzz_ops_tsan
 	./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_M_SECS)
 	OTTO_MALLOC_OPTIONS="$${OTTO_MALLOC_OPTIONS}m" \
 	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c $(SRCS)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
-	    $(OTTO_CFLAGS) -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
-	    -DOTTO_LIBFUZZER -o $@ tests/fuzz_ops.c ottomalloc.c $(LIBS)
+	    $(OTTO_CFLAGS) $(TEST_NOCONF) -U_FORTIFY_SOURCE \
+	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -DOTTO_LIBFUZZER -o $@ tests/fuzz_ops.c ottomalloc.c $(LIBS)
 
 # The same split as make tsan, for ASan's shadow: in obsdmalloc, under M,
 # RSS grew by about 25 MB per 1,000 inputs and passed libFuzzer's 2 GB
 # limit after about 80,000 (75 s); under m, 377 MB after 200,000.
 fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
+	@sh tests/check_noconf.sh tests/fuzz_ops_libfuzzer
 	mkdir -p tests/corpus
 	./tests/fuzz_ops_libfuzzer -max_total_time=$(FUZZ_M_SECS) tests/corpus
 	OTTO_MALLOC_OPTIONS="$${OTTO_MALLOC_OPTIONS}m" \
@@ -380,7 +415,8 @@ clean:
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
 	    otto_hurdprobe.out \
-	    otto_exports.map otto_ldprobe.map tests/libotto_leak.so \
+	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
+	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:

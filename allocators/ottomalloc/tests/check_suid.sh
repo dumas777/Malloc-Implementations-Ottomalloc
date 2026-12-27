@@ -12,12 +12,20 @@ prog=$1
 ulimit -c 0
 rc=0
 
-check() {	# name, then the environment to run with
+# name, the reason it must give, then the environment to run with ("-u
+# NAME": without it)
+check() {
 	name=$1
-	shift
-	out=$(env "$@" "$prog" 2>&1)
+	why=$2
+	shift 2
+	# POSIX env has no -u, nor has illumos': unset it in the subshell
+	if [ "$1" = -u ]; then
+		out=$(unset "$2"; shift 2; env "$@" "$prog" 2>&1)
+	else
+		out=$(env "$@" "$prog" 2>&1)
+	fi
 	st=$?
-	if [ "$st" -eq 2 ] && echo "$out" | grep -q 'INVALID'; then
+	if [ "$st" -eq 2 ] && echo "$out" | grep -q "INVALID: $why"; then
 		printf '%-24s ok\n' "$name"
 	else
 		printf '%-24s FAIL\n' "$name"
@@ -28,8 +36,8 @@ check() {	# name, then the environment to run with
 
 # not set-user-ID: X is honoured, so it would abort (or, without the
 # check, a reader might take an abort for the test's verdict)
-check suid_not_setuid OTTO_MALLOC_OPTIONS=X
+check suid_not_setuid "not set-user-ID" OTTO_MALLOC_OPTIONS=X
 # X missing: the allocation fails either way, proving nothing
-check suid_without_x -u OTTO_MALLOC_OPTIONS
-check suid_other_opts OTTO_MALLOC_OPTIONS=J
+check suid_without_x "run with OTTO_MALLOC_OPTIONS=X" -u OTTO_MALLOC_OPTIONS
+check suid_other_opts "run with OTTO_MALLOC_OPTIONS=X" OTTO_MALLOC_OPTIONS=J
 exit $rc

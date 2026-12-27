@@ -5,7 +5,6 @@
  * read when the library loads, so each case runs in a freshly exec'd
  * process.
  */
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -19,6 +18,7 @@
 #include <unistd.h>
 
 #include "../ottomalloc.h"
+#include "no_core.h"
 
 #ifndef OTTO_MALLOC_CONF
 #error "build with -DOTTO_MALLOC_CONF=\"path\""
@@ -169,8 +169,6 @@ check(const char *name, const char *conf, int expect_abort)
 int
 main(int argc, char *argv[])
 {
-	struct rlimit rl = { 0, 0 };
-
 	if (argc == 2 && strcmp(argv[1], "child-late") == 0) {
 		/*
 		 * Lazy init: options are read on the first allocation, not
@@ -184,12 +182,12 @@ main(int argc, char *argv[])
 		fclose(f);
 		if (chmod(OTTO_MALLOC_CONF, 0644) != 0)	/* not the umask's */
 			return 2;
-		setrlimit(RLIMIT_CORE, &rl);
+		no_core();
 		(void)otto_malloc(SIZE_MAX / 2);
 		return 0;		/* 'X' was not seen */
 	}
 	if (argc == 2 && strcmp(argv[1], "child") == 0) {
-		setrlimit(RLIMIT_CORE, &rl);
+		no_core();
 		(void)otto_malloc(SIZE_MAX / 2);
 		return 0;		/* returned NULL: no 'X' */
 	}

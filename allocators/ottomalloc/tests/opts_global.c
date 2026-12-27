@@ -3,7 +3,6 @@
  * Here "X" (xmalloc): an allocation that fails must abort instead of
  * returning NULL.  Exits 0 only if that happens.
  */
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <stdint.h>
@@ -12,17 +11,17 @@
 #include <unistd.h>
 
 #include "../ottomalloc.h"
+#include "no_core.h"
 
 const char *const otto_malloc_options = "X";
 
 int
 main(void)
 {
-	struct rlimit rl = { 0, 0 };
 	int status;
 	pid_t pid;
 
-	setrlimit(RLIMIT_CORE, &rl);
+	no_core();
 	pid = fork();
 	if (pid == 0) {
 		(void)otto_malloc(SIZE_MAX / 2);
