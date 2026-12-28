@@ -2799,6 +2799,31 @@ kernel_can_seal(void)
  * also forbids unmapping, so there only the pool block is sealed (the
  * options page is in the library's data, which dlclose() unmaps).
  */
+/*
+ * Can the protection of the page at p, which is read/write, still be
+ * changed?  mseal refuses every mprotect(), even one that changes nothing;
+ * PROT_MAX refuses only a right the page may never get.  Asked for without
+ * PROT_WRITE, since a system may forbid memory that is both writable and
+ * executable whether it is sealed or not (until 2026-12-28 these tests then
+ * showed nothing).  Put back at once.
+ */
+static int
+rw_page_opens(uintptr_t p)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *page = (void *)(p & ~(uintptr_t)(pg - 1));
+#if defined(SYS_mseal)
+	int ask = PROT_READ | PROT_WRITE;
+#else
+	int ask = PROT_READ | PROT_EXEC;
+#endif
+
+	if (mprotect(page, pg, ask) != 0)
+		return 0;
+	(void)mprotect(page, pg, PROT_READ | PROT_WRITE);
+	return 1;
+}
+
 static void
 check_sealed(void)
 {
@@ -2813,20 +2838,9 @@ check_sealed(void)
 	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
 	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
 	    PROT_READ | PROT_WRITE) != 0);
-	/*
-	 * ... and the descriptors between them, first page and last: mseal
-	 * refuses every mprotect(), PROT_MAX one that adds rights
-	 */
-#if defined(SYS_mseal)
-	CHECK(mprotect((void *)(a[2] + pg), pg, PROT_READ | PROT_WRITE) != 0);
-	CHECK(mprotect((void *)(a[2] + a[3] - 2 * pg), pg,
-	    PROT_READ | PROT_WRITE) != 0);
-#else
-	CHECK(mprotect((void *)(a[2] + pg), pg,
-	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
-	CHECK(mprotect((void *)(a[2] + a[3] - 2 * pg), pg,
-	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
-#endif
+	/* ... and the descriptors between them, first page and last */
+	CHECK(!rw_page_opens(a[2] + pg));
+	CHECK(!rw_page_opens(a[2] + a[3] - 2 * pg));
 #if !defined(SYS_mseal)
 	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
 		fprintf(stderr, "options page made writable again\n");
@@ -2837,8 +2851,7 @@ check_sealed(void)
 		return;
 	}
 	CHECK(a[4] != 0);
-	CHECK(mprotect((void *)(a[4] & ~(uintptr_t)(pg - 1)), pg,
-	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
+	CHECK(!rw_page_opens(a[4]));
 #endif
 }
 
