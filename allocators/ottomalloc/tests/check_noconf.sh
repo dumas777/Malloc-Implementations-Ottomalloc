@@ -11,7 +11,10 @@ p=$(getconf PATH 2>/dev/null) && PATH=$p:$PATH
 rc=0
 for prog in "$@"; do
 	[ -f "$prog" ] || continue		# not built on this system
-	if ! LC_ALL=C grep -q -e '/dev/null/ottomalloc[.]conf' "$prog"; then
+	# one string to a line: grep need not read binary files (Solaris'
+	# POSIX one found nothing past the first bytes: every program failed)
+	if ! LC_ALL=C tr '\000' '\n' < "$prog" |
+	    LC_ALL=C grep -q -e '/dev/null/ottomalloc[.]conf'; then
 		[ $rc = 1 ] || printf '%-24s FAIL\n' check_noconf
 		echo "    $prog reads the system's options file:" \
 		    "delete it and run make again (TEST_NOCONF in the Makefile)"
