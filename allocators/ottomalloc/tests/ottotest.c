@@ -44,6 +44,7 @@ void	otto_test_set_random(void (*)(void *, size_t));
 int	otto_test_kernel_random(void);
 void	otto_test_child_random(void *, size_t);
 int	otto_test_pool_count(void);
+int	otto_test_thread_pool(void);
 void	otto_test_set_pool_index(int, int);
 void	otto_malloc_lock(int);		/* hidden, but linked in */
 int	otto_test_randmap_on(void);
@@ -55,6 +56,8 @@ void	otto_test_sealed_areas(uintptr_t *);
 #define TIMEOUT_SECS	60
 
 static int failures;
+static const char *self_path;	/* argv[0] */
+#define PRINT_POOL	"--pool"	/* argv[1]: write this thread's pool */
 
 #define CHECK(cond) do {						\
 	if (!(cond)) {							\
@@ -2061,6 +2064,133 @@ t_fork_first_choices(void)
 }
 
 /*
+ * Which threads share a pool (OTTO FIX #41, from obsdmalloc's OBM FIX
+ * #32).  OpenBSD takes the kernel's thread id modulo the number of pools,
+ * and its kernel picks thread ids at random, so nobody can tell which
+ * threads will allocate next to each other.  With sequential numbers the
+ * first and the eighth always shared a pool.  Even so, threads must be
+ * spread evenly: each round of as many threads as there are pools for them
+ * uses every pool once.
+ */
+#define POOL_ROUNDS	8
+#define MAX_POOLS	32
+
+static void *
+note_pool(void *arg)
+{
+	otto_free(otto_malloc(1));
+	*(int *)arg = otto_test_thread_pool();
+	return NULL;
+}
+
+/* the pools of n new threads, started one after the other */
+static void
+note_pools(int *out, int n)
+{
+	pthread_t t;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		CHECK(pthread_create(&t, NULL, note_pool, &out[i]) == 0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+static void
+t_thread_pools(void)
+{
+	int a[POOL_ROUNDS * MAX_POOLS], i, j, n, k, periodic = 1;
+
+	note_pool(&a[0]);			/* this thread is the first */
+	n = otto_test_pool_count() - 1;		/* pool 0: malloc_conceal */
+	CHECK(n > 1 && n < MAX_POOLS);
+	note_pools(a + 1, POOL_ROUNDS * n - 1);
+	for (i = 0; i < POOL_ROUNDS * n; i += n)
+		for (j = i; j < i + n; j++) {
+			CHECK(a[j] >= 1 && a[j] <= n);
+			for (k = i; k < j; k++)
+				CHECK(a[j] != a[k]);	/* evenly spread */
+		}
+	for (i = 0; i < (POOL_ROUNDS - 1) * n; i++)
+		if (a[i] != a[i + n])
+			periodic = 0;
+	if (periodic)
+		fprintf(stderr, "threads i and i + %d always share a pool\n",
+		    n);
+	CHECK(!periodic);			/* by chance: 7!^-7 */
+}
+
+/* ... nor may the order be the same in every process. */
+static void
+t_thread_pools_differ(void)
+{
+	int i, pool, first = 0, fds[2], status, differ = 0;
+	pid_t pid;
+
+	for (i = 0; i < 16; i++) {
+		CHECK(pipe(fds) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			dup2(fds[1], STDOUT_FILENO);
+			execl(self_path, self_path, PRINT_POOL, (char *)NULL);
+			_exit(127);
+		}
+		close(fds[1]);
+		CHECK(read(fds[0], &pool, sizeof(pool)) ==
+		    (ssize_t)sizeof(pool));
+		close(fds[0]);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		CHECK(pool >= 1 && pool < MAX_POOLS);
+		if (i == 0)
+			first = pool;
+		else if (pool != first)
+			differ = 1;
+	}
+	if (!differ)
+		fprintf(stderr, "the first thread's pool is always %d\n",
+		    first);
+	CHECK(differ);				/* by chance: 7^-15 */
+}
+
+/*
+ * ... nor in two children of one process: an attacker who took over one
+ * child of a forking server would know its siblings' order.
+ */
+static void
+t_fork_thread_pools(void)
+{
+	int a[2][3 * MAX_POOLS], i, n, fds[2], status;
+	size_t len;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));
+	n = otto_test_pool_count() - 1;
+	CHECK(n > 1 && n < MAX_POOLS);
+	len = 3 * n * sizeof(a[0][0]);
+	for (i = 0; i < 2; i++) {
+		CHECK(pipe(fds) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			note_pools(a[i], 3 * n);
+			CHECK(write(fds[1], a[i], len) == (ssize_t)len);
+			_exit(0);
+		}
+		close(fds[1]);
+		CHECK(read(fds[0], a[i], len) == (ssize_t)len);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		close(fds[0]);
+	}
+	if (memcmp(a[0], a[1], len) == 0)
+		fprintf(stderr, "two fork children spread their threads over "
+		    "the pools in the same order\n");
+	CHECK(memcmp(a[0], a[1], len) != 0);	/* by chance: 7!^-2 at most */
+}
+
+/*
  * fork() while other threads hold malloc locks must not deadlock.  The
  * child runs as many threads as there can be pools, so between them they
  * take every pool lock a spinner might have held at fork time.
@@ -2317,6 +2447,113 @@ t_fork_child_random(void)
 		CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 		otto_free(otto_malloc(1));	/* now set up before the fork */
 	}
+}
+
+/*
+ * OTTO FIX (#43): fork() in one thread while another makes the program's
+ * first allocation.  Setting the pools up draws random bytes, and on its
+ * first use NetBSD's arc4random() calls pthread_atfork(), which waits until
+ * a fork() in progress is over.  That fork() waits, in the library's
+ * prepare handler, for the lock that setup holds: setup must not hold it
+ * during libc's first use.
+ *
+ * This prepare handler was registered last, so it runs first: fork() is
+ * then under way, and has not reached the library's handler yet.
+ */
+static int fork_began, fork_ended;	/* set by the handlers below */
+static int setup_draws;			/* setup is in arc4random_buf() */
+static int setup_stuck;			/* ... and fork() waited for it */
+static int setup_standin;		/* arc4random_buf() is the stand-in */
+
+static int
+flag_set(int *flag, int secs)
+{
+	struct timespec ms1 = { 0, 1000000 };
+	int i;
+
+	for (i = 0; i < secs * 1000; i++) {
+		if (__atomic_load_n(flag, __ATOMIC_ACQUIRE))
+			return 1;
+		nanosleep(&ms1, NULL);
+	}
+	return 0;
+}
+
+static void
+fork_begins(void)
+{
+	struct timespec ms200 = { 0, 200000000 };
+
+	__atomic_store_n(&fork_began, 1, __ATOMIC_RELEASE);
+	if (setup_standin)
+		CHECK(flag_set(&setup_draws, 10));
+	else			/* time enough to get into libc's */
+		nanosleep(&ms200, NULL);
+}
+
+static void
+fork_ends(void)
+{
+	__atomic_store_n(&fork_ended, 1, __ATOMIC_RELEASE);
+}
+
+/* arc4random_buf() whose first call waits for a fork() in progress */
+static void
+waits_for_fork(void *buf, size_t n)
+{
+	if (!__atomic_exchange_n(&setup_draws, 1, __ATOMIC_ACQ_REL) &&
+	    !flag_set(&fork_ended, 5))
+		setup_stuck = 1;
+	arc4random_buf(buf, n);
+}
+
+static void *
+first_malloc(void *arg)
+{
+	(void)arg;
+	CHECK(flag_set(&fork_began, 10));
+	otto_free(otto_malloc(100));
+	return NULL;
+}
+
+static void
+fork_during_setup(int standin)
+{
+	pthread_t t;
+	pid_t pid;
+	int status;
+
+	alarm(30);
+	setup_standin = standin;
+	if (standin)
+		otto_test_set_random(waits_for_fork);
+	CHECK(pthread_atfork(fork_begins, fork_ends, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, first_malloc, NULL) == 0);
+	CHECK(otto_test_pool_count() == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		child_worker(NULL);
+		_exit(0);
+	}
+	CHECK(!child_stuck(pid, &status, 10));
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	pthread_join(t, NULL);
+	CHECK(otto_test_pool_count() > 0);
+	CHECK(!setup_stuck);
+}
+
+static void
+t_fork_during_setup(void)
+{
+	fork_during_setup(1);
+}
+
+/* the same with the C library's own generator */
+static void
+t_fork_during_setup_libc(void)
+{
+	fork_during_setup(0);
 }
 
 /*
@@ -2863,7 +3100,12 @@ static const struct test tests[] = {
 	{ "fork_libc_random_nofile", t_fork_libc_random_nofile, NULL, E_OK,
 	    NULL },
 	{ "fork_child_random",	t_fork_child_random,	NULL,	E_OK, NULL },
+	{ "fork_during_setup",	t_fork_during_setup,	NULL,	E_OK, NULL },
+	{ "fork_during_setup_libc", t_fork_during_setup_libc, NULL, E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
+	{ "thread_pools",	t_thread_pools,		NULL,	E_OK, NULL },
+	{ "thread_pools_differ", t_thread_pools_differ, NULL,	E_OK, NULL },
+	{ "fork_thread_pools",	t_fork_thread_pools,	NULL,	E_OK, NULL },
 	{ "uniform_small_bounds", t_uniform_small_bounds, NULL,	E_OK, NULL },
 	{ "cancel_during_error", t_cancel_during_error, NULL,	E_ABORT,
 	    "double free" },
@@ -2980,6 +3222,11 @@ main(int argc, char *argv[])
 	size_t i, ran = 0;
 	int j, only;
 
+	self_path = argv[0];
+	if (argc == 2 && strcmp(argv[1], PRINT_POOL) == 0) {
+		note_pool(&j);
+		return write(STDOUT_FILENO, &j, sizeof(j)) != sizeof(j);
+	}
 	if (argc == 2 && strcmp(argv[1], "-l") == 0) {
 		for (i = 0; i < NTESTS; i++)
 			printf("%s\n", tests[i].name);

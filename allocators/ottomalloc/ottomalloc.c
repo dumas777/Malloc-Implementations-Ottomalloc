@@ -1039,14 +1039,77 @@ otto_malloc_unlock(int n)
 	otto_held &= ~((uint32_t)1 << n);
 }
 
+/*
+ * OTTO FIX (#41): which pool a thread allocates from.  malloc.c takes the
+ * thread id modulo the number of pools.  OpenBSD's kernel picks thread ids
+ * at random, so nobody can tell which threads will share a pool; the
+ * sequential numbers used here before told: the first and the eighth
+ * thread always did.
+ *
+ * Threads now go to the pools in rounds.  A round is as many threads as
+ * there are pools for them, and uses each pool once, in a random order of
+ * its own, so they stay evenly spread.  The order comes from a secret of
+ * this process, not straight from the random source: getpool() comes
+ * before any lock is taken, so a signal handler that allocates may
+ * interrupt it.  Only the first thread here draws random bytes, for the
+ * key, with pool 1 locked as malloc would (a handler that interrupts that
+ * gets malloc's "recursive call").  A fork child draws a key of its own
+ * (otto_atfork_child()): its siblings must not share its order.  From
+ * obsdmalloc (OBM FIX #32).
+ */
+static _Atomic uint64_t otto_thread_key;	/* 0: none yet */
+
+/* the splitmix64 finaliser */
+static inline uint64_t
+otto_mix64(uint64_t x)
+{
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static __attribute__((__noinline__)) unsigned int
+otto_new_thread_id(void)
+{
+	static atomic_uint threads;
+	unsigned int n = mopts.malloc_mutexes - 1, seq, i, j;
+	unsigned char order[_MALLOC_MUTEXES], t;
+	uint64_t key, x;
+
+	key = atomic_load_explicit(&otto_thread_key, memory_order_relaxed);
+	if (key == 0) {
+		otto_malloc_lock(1);
+		key = atomic_load_explicit(&otto_thread_key,
+		    memory_order_relaxed);
+		while (key == 0)
+			arc4random_buf(&key, sizeof(key));
+		atomic_store_explicit(&otto_thread_key, key,
+		    memory_order_relaxed);
+		otto_malloc_unlock(1);
+	}
+	seq = atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed);
+
+	/* this round's order (Fisher and Yates' shuffle) */
+	x = otto_mix64(key ^ otto_mix64((uint64_t)(seq / n) + 1));
+	for (i = 0; i < n; i++)
+		order[i] = i;
+	for (i = n - 1; i > 0; i--) {
+		x += 0x9e3779b97f4a7c15ULL;
+		j = otto_mix64(x) % (i + 1);
+		t = order[i];
+		order[i] = order[j];
+		order[j] = t;
+	}
+	return n + order[seq % n];		/* never 0 */
+}
+
 struct otto_tib *
 otto_tib_get(void)
 {
-	static atomic_uint next_tid;
 	static _Thread_local struct otto_tib tib;
 
 	if (tib.tib_tid == 0)
-		tib.tib_tid = atomic_fetch_add(&next_tid, 1) + 1;
+		tib.tib_tid = otto_new_thread_id();
 	return &tib;
 }
 
@@ -1167,6 +1230,8 @@ otto_atfork_child(void)
 	otto_kleft = 0;			/* the parent's, if it is a child too */
 #endif
 	otto_seal_off = 1;		/* see otto_mimmutable() */
+	/* its own order of threads over the pools (OTTO FIX #41) */
+	atomic_store_explicit(&otto_thread_key, 0, memory_order_relaxed);
 
 	/* a new placement window, not the parent's (option M, OTTO FIX #23) */
 	atomic_store_explicit(&otto_rwin, 0, memory_order_relaxed);
@@ -1228,6 +1293,15 @@ otto_init(void)
 	atomic_store_explicit(&otto_atfork_pending, 1, memory_order_relaxed);
 	otto_register_atfork_late();
 	/* The pools are set up on first use: otto_init_pools(). */
+#ifndef OTTO_HAVE_GETENTROPY
+	/*
+	 * OTTO FIX (#43): but let the C library set its random generator up
+	 * now, before there are threads.  Fork children have no other source
+	 * here, and NetBSD's would hang for good in a child forked while
+	 * another thread was in its first use.
+	 */
+	(void)arc4random();
+#endif
 	errno = saved_errno;
 }
 
@@ -1272,6 +1346,14 @@ otto_init_pools(void)
 
 	if (threads) {
 		(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+		/*
+		 * OTTO FIX (#43): let the C library set its random generator
+		 * up now, with no lock of ours held.  On the first use,
+		 * NetBSD's calls pthread_atfork(), which waits until a fork()
+		 * in another thread is over.  Under otto_init_lock, which that
+		 * fork() waits for (otto_atfork_prepare()), both hung for good.
+		 */
+		(void)arc4random();
 		pthread_mutex_lock(&otto_init_lock);
 	}
 	if (!atomic_load_explicit(&otto_ready, memory_order_relaxed)) {
@@ -1641,6 +1723,15 @@ int
 otto_test_pool_count(void)
 {
 	return mopts.malloc_pool[1] == NULL ? 0 : (int)mopts.malloc_mutexes;
+}
+
+/* The pool this thread allocates from (1 and up), as in getpool(). */
+int	otto_test_thread_pool(void);
+
+int
+otto_test_thread_pool(void)
+{
+	return 1 + TIB_GET()->tib_tid % (mopts.malloc_mutexes - 1);
 }
 
 /*

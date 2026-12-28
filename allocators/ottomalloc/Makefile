@@ -72,8 +72,17 @@ OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		$(A4_CFLAGS) $(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
+# HARDEN_BRANCH: the CPU's branch protection (OTTO FIX #42, from obsdmalloc's
+# OBM FIX #34), where the compiler has it for this processor (x86_64 and
+# aarch64): landing pads for indirect branches, and return addresses kept on
+# the CPU's shadow stack or signed.
+HARDEN_BRANCH != for f in -fcf-protection=full -mbranch-protection=standard; do \
+		    echo 'int main(void) { return 0; }' | $(CC) -Werror $$f \
+		    -x c -o otto_ldprobe.out - >/dev/null 2>&1 && \
+		    printf '%s ' "$$f"; \
+		done; rm -f otto_ldprobe.out
 HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
-		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+		$(HARDEN_BRANCH) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 HARDEN_ON !=	[ -n "$(HARDEN_CFLAGS)" ] && echo 1 || echo 0
 # ... and the linker's: read-only relocations, bound at load time.  Each
 # only where this linker accepts it (Solaris ld has no -z relro).
@@ -292,6 +301,8 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	    check_exports_leak || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
+	sh tests/check_branch.sh libottomalloc.so \
+	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
 	static_runs=1; \
 	if echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) -static \
@@ -417,6 +428,7 @@ clean:
 	    otto_hurdprobe.out \
 	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
 	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
+	    tests/entry_marks \
 	    $(TESTS) tests/suid $(TEST_CONF)
 
 gnu-test:
