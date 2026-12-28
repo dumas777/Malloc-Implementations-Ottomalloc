@@ -117,6 +117,7 @@ All runs used ASan+UBSan (clang 19) on Linux x86_64, with `tests/fuzz_ops.c`.
 | Final built-in run, 4 threads, 30 s each | none, C, F, G, J, JJ, S, R, U, CFGJ, `<<<<<<`, `<<<<<`, `>>>>`, `++++`, `--` | Clean. |
 | Final libFuzzer, 4 workers, 90 s each, seeded | none, C, F, G, CFGJ, U, `<<<<<`, `++++` | Clean: coverage about 1,330–1,420 edges and 9,000–9,800 features, corpus 4,070 inputs. |
 | After lazy init and dlclose release, built-in 15 s (4 threads) and libFuzzer 60 s (4 workers) | all 15 / none, C, U, CFGJ | Clean: libFuzzer coverage about 1,470–1,555 edges and 9,400–10,100 features, corpus 4,382 inputs. |
+| 2026-12-28, with #41 to #47: built-in, 1 and 4 threads, 30 s each, gcc 14 and clang 19 (NetBSD 11.1: gcc 12); TSan 20 s and 30 s; libFuzzer 20 s and 30 s | none, C, F, G, J, JJ, S, R, U, CFGJ, `<<<<<<`, `>>>>`, `++++`, `--`, UJJ, GU, GUJJ, CFGUJJ, FJJ, Gm / default and `m` | Clean. |
 
 Until 2026-12-27 the fuzzers read the machine's `/etc/ottomalloc.conf`, whose options would have been added to every set in this table. They no longer do (`tests/check_noconf.sh`, from obsdmalloc). The machine used on that date had no such file.
 
