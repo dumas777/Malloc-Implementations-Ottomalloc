@@ -1579,8 +1579,14 @@ otto_release_all(void)
 		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
 			struct smallcache *c = &d->smallcache[j];
 
+			/*
+			 * OTTO FIX (#47): the address of a page that was
+			 * never used has its lowest bit set, and munmap()
+			 * refused it: up to 63 pages stayed mapped.
+			 */
 			for (k = 0; k < c->length; k++)
-				munmap(c->pages[k], (j + 1) * MALLOC_PAGESIZE);
+				munmap(MASK_POINTER(c->pages[k]),
+				    (j + 1) * MALLOC_PAGESIZE);
 			c->length = 0;
 		}
 		for (k = 0; k < d->bigcache_size; k++)
