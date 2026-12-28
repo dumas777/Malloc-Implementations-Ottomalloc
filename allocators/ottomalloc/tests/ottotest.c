@@ -2813,6 +2813,20 @@ check_sealed(void)
 	CHECK(mprotect((void *)a[2], pg, PROT_READ | PROT_WRITE) != 0);
 	CHECK(mprotect((void *)(a[2] + a[3] - pg), pg,
 	    PROT_READ | PROT_WRITE) != 0);
+	/*
+	 * ... and the descriptors between them, first page and last: mseal
+	 * refuses every mprotect(), PROT_MAX one that adds rights
+	 */
+#if defined(SYS_mseal)
+	CHECK(mprotect((void *)(a[2] + pg), pg, PROT_READ | PROT_WRITE) != 0);
+	CHECK(mprotect((void *)(a[2] + a[3] - 2 * pg), pg,
+	    PROT_READ | PROT_WRITE) != 0);
+#else
+	CHECK(mprotect((void *)(a[2] + pg), pg,
+	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
+	CHECK(mprotect((void *)(a[2] + a[3] - 2 * pg), pg,
+	    PROT_READ | PROT_WRITE | PROT_EXEC) != 0);
+#endif
 #if !defined(SYS_mseal)
 	if (mprotect((void *)a[0], a[1], PROT_READ | PROT_WRITE) == 0)
 		fprintf(stderr, "options page made writable again\n");
