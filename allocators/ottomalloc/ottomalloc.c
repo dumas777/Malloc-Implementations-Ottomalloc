@@ -212,6 +212,37 @@ otto_explicit_bzero(void *p, size_t n)
 #endif
 #endif
 
+#ifdef OTTO_TEST_HOOKS
+/*
+ * Test hook: the next n mappings succeed and the ones after them fail
+ * (n < 0: none does), and every mprotect() in malloc.c fails (noprot = 1)
+ * or not (0), with ENOMEM, as when memory or the number of mappings runs
+ * out.
+ */
+void	otto_test_nomem(long, int);
+
+static long otto_mmaps_left = -1;
+static int otto_noprot;
+
+void
+otto_test_nomem(long n, int noprot)
+{
+	otto_mmaps_left = n;
+	otto_noprot = noprot;
+}
+
+static int
+otto_test_mprotect(void *p, size_t len, int prot)
+{
+	if (otto_noprot) {
+		errno = ENOMEM;
+		return -1;
+	}
+	return mprotect(p, len, prot);
+}
+#define mprotect(p, len, prot)	otto_test_mprotect((p), (len), (prot))
+#endif /* OTTO_TEST_HOOKS */
+
 /*
  * mmap(2) wrapper; where needed it also implements MAP_CONCEAL (#3, #25).
  * Mappings at no particular address get a random one (option M, OTTO FIX
@@ -233,6 +264,14 @@ otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 
 	int f = flags;
 
+#ifdef OTTO_TEST_HOOKS
+	if (otto_mmaps_left == 0) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	if (otto_mmaps_left > 0)
+		otto_mmaps_left--;
+#endif
 #if defined(PROT_MPROTECT)
 	prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
 #endif
@@ -576,6 +615,7 @@ otto_arc4random_uniform(uint32_t upper_bound)
 
 #undef dprintf
 #undef vdprintf
+#undef mprotect
 
 /*
  * OTTO FIX (#23), option M (on by default, except on GNU/Hurd and NetBSD:
@@ -1014,12 +1054,19 @@ otto_check_index(int n)
 		wrterror(NULL, "bad pool index %d", n);
 }
 
+#ifdef OTTO_TEST_HOOKS
+static atomic_long otto_locks_taken;
+#endif
+
 void
 otto_malloc_lock(int n)
 {
 	uint32_t bit;
 
 	otto_check_index(n);
+#ifdef OTTO_TEST_HOOKS
+	atomic_fetch_add_explicit(&otto_locks_taken, 1, memory_order_relaxed);
+#endif
 	if (atomic_load_explicit(&otto_atfork_pending, memory_order_relaxed))
 		otto_register_atfork_late();	/* OTTO FIX (#28) */
 	bit = (uint32_t)1 << n;
@@ -1040,8 +1087,8 @@ otto_malloc_unlock(int n)
 }
 
 /*
- * OTTO FIX (#41): which pool a thread allocates from.  malloc.c takes the
- * thread id modulo the number of pools.  OpenBSD's kernel picks thread ids
+ * OTTO FIX (#41): which pool a thread allocates from.  OpenBSD takes the
+ * thread id modulo the number of pools.  Its kernel picks thread ids
  * at random, so nobody can tell which threads will share a pool; the
  * sequential numbers used here before told: the first and the eighth
  * thread always did.
@@ -1069,7 +1116,7 @@ otto_mix64(uint64_t x)
 }
 
 static __attribute__((__noinline__)) unsigned int
-otto_new_thread_id(void)
+otto_new_thread_pool(void)
 {
 	static atomic_uint threads;
 	unsigned int n = mopts.malloc_mutexes - 1, seq, i, j;
@@ -1100,17 +1147,23 @@ otto_new_thread_id(void)
 		order[i] = order[j];
 		order[j] = t;
 	}
-	return n + order[seq % n];		/* never 0 */
+	return 1 + order[seq % n];		/* pool 0: malloc_conceal() */
 }
 
-struct otto_tib *
-otto_tib_get(void)
+/*
+ * This thread's pool.  Its number is kept (OTTO FIX #46), not worked out for
+ * every call; it is in writable memory, so it is checked before it is used.
+ */
+static inline unsigned int
+otto_thread_pool(void)
 {
-	static _Thread_local struct otto_tib tib;
+	unsigned int n = otto_my_pool;
 
-	if (tib.tib_tid == 0)
-		tib.tib_tid = otto_new_thread_id();
-	return &tib;
+	if (n == 0)
+		otto_my_pool = n = otto_new_thread_pool();
+	if (n >= mopts.malloc_mutexes)		/* overwritten */
+		wrterror(NULL, "bad pool index %u", n);
+	return n;
 }
 
 #ifndef OTTO_MALLOC_CONF
@@ -1731,7 +1784,54 @@ int	otto_test_thread_pool(void);
 int
 otto_test_thread_pool(void)
 {
-	return 1 + TIB_GET()->tib_tid % (mopts.malloc_mutexes - 1);
+	return otto_thread_pool();
+}
+
+/* Overwrite this thread's pool number. */
+void	otto_test_set_thread_pool(unsigned);
+
+void
+otto_test_set_thread_pool(unsigned n)
+{
+	otto_my_pool = n;
+}
+
+/* The pool locks taken so far. */
+long	otto_test_locks(void);
+
+long
+otto_test_locks(void)
+{
+	return atomic_load_explicit(&otto_locks_taken, memory_order_relaxed);
+}
+
+/*
+ * The slots in this thread's table of pages and large blocks, out[0], and
+ * how many of them are free, out[1].
+ */
+void	otto_test_table(size_t *);
+
+void
+otto_test_table(size_t *out)
+{
+	struct dir_info *d = getpool();
+
+	out[0] = d->regions_total;
+	out[1] = d->regions_free;
+}
+
+/*
+ * Test hook: page i of this thread's cache of single pages, NULL past
+ * the last one.
+ */
+void	*otto_test_cached_page(int);
+
+void *
+otto_test_cached_page(int i)
+{
+	struct smallcache *c = &getpool()->smallcache[0];
+
+	return i < c->length ? MASK_POINTER(c->pages[i]) : NULL;
 }
 
 /*

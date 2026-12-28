@@ -371,8 +371,7 @@ getpool(void)
 	if (mopts.malloc_pool[1] == NULL || !mopts.malloc_pool[1]->malloc_mt)
 		return mopts.malloc_pool[1];
 	else	/* first one reserved for special pool */
-		return mopts.malloc_pool[1 + TIB_GET()->tib_tid %
-		    (mopts.malloc_mutexes - 1)];
+		return mopts.malloc_pool[otto_thread_pool()]; /* OTTO #46 */
 }
 
 static __dead void
@@ -685,7 +684,11 @@ insert(struct dir_info *d, void *p, size_t sz, void *f)
 	size_t mask;
 	void *q;
 
-	if (d->regions_free * 4 < d->regions_total || d->regions_total == 0) {
+	/*
+	 * OTTO FIX (#46): at most half full (was: three quarters): the runs
+	 * that find() and delete() walk stay short, for about 1% more memory.
+	 */
+	if (d->regions_free * 2 < d->regions_total || d->regions_total == 0) {
 		if (omalloc_grow(d))
 			return 1;
 	}
@@ -767,19 +770,21 @@ delete(struct dir_info *d, struct region_info *ri)
 static inline void
 junk_free(int junk, void *p, size_t sz)
 {
-	size_t i, step = 1;
+	size_t i, step;
 	uint64_t *lp = p;
 
 	if (junk == 0 || sz == 0)
 		return;
-	sz /= sizeof(uint64_t);
-	if (junk == 1) {
-		if (sz > MALLOC_PAGESIZE / sizeof(uint64_t))
-			sz = MALLOC_PAGESIZE / sizeof(uint64_t);
-		step = sz / 4;
-		if (step == 0)
-			step = 1;
+	if (junk == 2) {			/* OTTO FIX (#46) */
+		memset(p, SOME_FREEJUNK, sz);
+		return;
 	}
+	sz /= sizeof(uint64_t);
+	if (sz > MALLOC_PAGESIZE / sizeof(uint64_t))
+		sz = MALLOC_PAGESIZE / sizeof(uint64_t);
+	step = sz / 4;
+	if (step == 0)
+		step = 1;
 	/* Do not always put the free junk bytes in the same spot.
 	   There is modulo bias here, but we ignore that. */
 	for (i = mopts.junk_loc % step; i < sz; i += step)
@@ -818,6 +823,16 @@ validate_junk(struct dir_info *pool, void *p, size_t argsz)
 	}
 }
 
+/*
+ * How much of a region of sz bytes is open while it is in the cache.  With
+ * guard pages, the last page of two or more is one and stays closed (OTTO
+ * FIX #46); a single page (of chunks) has none.
+ */
+static inline size_t
+open_size(size_t sz)
+{
+	return sz > MALLOC_PAGESIZE ? sz - mopts.malloc_guard : sz;
+}
 
 /*
  * Cache maintenance.
@@ -867,7 +882,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			d->bigcache_used -= d->bigcache[i].psize;
 			tmp = d->bigcache[i].psize << MALLOC_PAGESHIFT;
 			if (!mopts.malloc_freeunmap)
-				validate_junk(d, r, tmp);
+				validate_junk(d, r, open_size(tmp));
 			if (munmap(r, tmp))
 				 wrterror(d, "munmap %p", r);
 			STATS_SUB(d->malloc_used, tmp);
@@ -880,7 +895,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 				/* OTTO FIX (#7): was r, possibly unset */
 				wrterror(d, "mprotect %p", p);
 		} else
-			junk_free(d->malloc_junk, p, sz);
+			junk_free(d->malloc_junk, p, open_size(sz));
 		d->bigcache[i].page = p;
 		d->bigcache[i].psize = psz;
 		d->bigcache_used += psz;
@@ -893,6 +908,15 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		return;
 	}
 	cache = &d->smallcache[psz - 1];
+	if (clear > 0)
+		explicit_bzero(p, clear);
+	/* OTTO FIX (#45): if it can't be closed, it must not stay in the cache */
+	if (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {
+		if (munmap(p, sz))
+			wrterror(d, "munmap %p", p);
+		STATS_SUB(d->malloc_used, sz);
+		return;
+	}
 	if (cache->length == cache->max) {
 		int fresh;
 		/* use a random slot */
@@ -901,7 +925,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		fresh = (uintptr_t)r & 1;
 		*(uintptr_t*)&r &= ~1UL;
 		if (!fresh && !mopts.malloc_freeunmap)
-			validate_junk(d, r, sz);
+			validate_junk(d, r, open_size(sz));
 		if (munmap(r, sz))
 			wrterror(d, "munmap %p", r);
 		STATS_SUB(d->malloc_used, sz);
@@ -910,20 +934,39 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		i = cache->length;
 
 	/* fill slot */
-	if (clear > 0)
-		explicit_bzero(p, clear);
-	if (mopts.malloc_freeunmap)
-		mprotect(p, sz, PROT_NONE);
-	else
-		junk_free(d->malloc_junk, p, sz);
+	if (!mopts.malloc_freeunmap)
+		junk_free(d->malloc_junk, p, open_size(sz));
 	cache->pages[i] = p;
 	cache->length++;
 }
 
+/*
+ * Give back a page of malloc(0) chunks.  It is inaccessible, and the cache
+ * writes junk to a page (unless freed pages are kept inaccessible): open it
+ * first.  OTTO FIX (#45): if that fails, the page is not for the cache.
+ */
+static void
+unmap_malloc0_page(struct dir_info *d, void *p)
+{
+	if (mopts.malloc_freeunmap ||
+	    mprotect(p, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE) == 0)
+		unmap(d, p, MALLOC_PAGESIZE, 0);
+	else if (munmap(p, MALLOC_PAGESIZE) == 0)	/* else a lost page */
+		STATS_SUB(d->malloc_used, MALLOC_PAGESIZE);
+}
+
+/*
+ * OTTO FIX (#45): with option U, a cached block that can't be opened stays
+ * in the cache, and there is no memory (it was returned closed).
+ *
+ * With option U the junk of a cached block is not checked, but written once
+ * the block is open again; not at junk level 2, where every caller fills
+ * the whole block itself (OTTO FIX #46).
+ */
 static void *
 map(struct dir_info *d, size_t sz, int zero_fill)
 {
-	size_t psz = sz >> MALLOC_PAGESHIFT;
+	size_t psz = sz >> MALLOC_PAGESHIFT, osz = open_size(sz);
 	u_short i;
 	void *p;
 	struct smallcache *cache;
@@ -945,18 +988,20 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			i = (j + base) & (d->bigcache_size - 1);
 			if (d->bigcache[i].psize == psz) {
 				p = d->bigcache[i].page;
+				if (mopts.malloc_freeunmap &&
+				    mprotect(p, osz, PROT_READ | PROT_WRITE))
+					return MAP_FAILED;
 				d->bigcache_used -= psz;
 				d->bigcache[i].page = NULL;
 				d->bigcache[i].psize = 0;
 
 				if (!mopts.malloc_freeunmap)
-					validate_junk(d, p, sz);
-				if (mopts.malloc_freeunmap)
-					mprotect(p, sz, PROT_READ | PROT_WRITE);
+					validate_junk(d, p, osz);
 				if (zero_fill)
-					memset(p, 0, sz);
-				else if (mopts.malloc_freeunmap)
-					junk_free(d->malloc_junk, p, sz);
+					memset(p, 0, osz);
+				else if (mopts.malloc_freeunmap &&
+				    d->malloc_junk < 2)
+					junk_free(d->malloc_junk, p, osz);
 				return p;
 			}
 			cached -= d->bigcache[i].psize;
@@ -966,30 +1011,37 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 		cache = &d->smallcache[psz - 1];
 		if (cache->length > 0) {
 			int fresh;
-			if (cache->length == 1)
-				p = cache->pages[--cache->length];
-			else {
-				i = getrbyte(d) % cache->length;
-				p = cache->pages[i];
-				cache->pages[i] = cache->pages[--cache->length];
-			}
+			i = cache->length == 1 ? 0 :
+			    getrbyte(d) % cache->length;
+			p = cache->pages[i];
 			/* check if page was not junked, i.e. "fresh
 			   we use the lsb of the pointer for that */	
 			fresh = (uintptr_t)p & 1UL;
 			*(uintptr_t*)&p &= ~1UL;
+			if (mopts.malloc_freeunmap &&
+			    mprotect(p, osz, PROT_READ | PROT_WRITE))
+				return MAP_FAILED;
+			cache->pages[i] = cache->pages[--cache->length];
 			if (!fresh && !mopts.malloc_freeunmap)
-				validate_junk(d, p, sz);
-			if (mopts.malloc_freeunmap)
-				mprotect(p, sz, PROT_READ | PROT_WRITE);
+				validate_junk(d, p, osz);
 			if (zero_fill)
-				memset(p, 0, sz);
-			else if (mopts.malloc_freeunmap)
-				junk_free(d->malloc_junk, p, sz);
+				memset(p, 0, osz);
+			else if (mopts.malloc_freeunmap && d->malloc_junk < 2)
+				junk_free(d->malloc_junk, p, osz);
 			return p;
 		}
 		if (psz <= 1) {
 			p = MMAP(cache->max * sz, d->mmap_flag);
 			if (p != MAP_FAILED) {
+				size_t rest = (cache->max - 1) * sz;
+
+				/* OTTO FIX (#45): as in unmap() */
+				if (mopts.malloc_freeunmap &&
+				    mprotect(p, rest, PROT_NONE)) {
+					munmap(p, rest);
+					STATS_ADD(d->malloc_used, sz);
+					return (char*)p + rest;
+				}
 				STATS_ADD(d->malloc_used, cache->max * sz);
 				cache->length = cache->max - 1;
 				for (i = 0; i < cache->max - 1; i++) {
@@ -998,12 +1050,8 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 					/* mark pointer in slot as not junked */
 					*(uintptr_t*)&cache->pages[i] |= 1UL;
 				}
-				if (mopts.malloc_freeunmap)
-					mprotect(p, (cache->max - 1) * sz,
-					    PROT_NONE);
-				p = (char*)p + (cache->max - 1) * sz;
 				/* zero fill not needed, freshly mmapped */
-				return p;
+				return (char*)p + rest;
 			}
 		}
 
@@ -1125,7 +1173,11 @@ omalloc_make_chunks(struct dir_info *d, u_int bucket, u_int listnum)
 	return bp;
 
 err:
-	unmap(d, pp, MALLOC_PAGESIZE, 0);
+	/* OTTO FIX (#44): the cache wrote junk to the closed page: a crash */
+	if (bucket == 0)
+		unmap_malloc0_page(d, pp);
+	else
+		unmap(d, pp, MALLOC_PAGESIZE, 0);
 	if (ff != NULL && ff != MAP_FAILED)
 		unmap(d, ff, MALLOC_PAGESIZE, 0);
 	return NULL;
@@ -1213,7 +1265,7 @@ fill_canary(char *ptr, size_t sz, size_t allocated)
 static void *
 malloc_bytes(struct dir_info *d, size_t size)
 {
-	u_int i, j, k, r, bucket, listnum;
+	u_int i, j, k, r, bits, bucket, listnum;
 	u_short	*lp;
 	struct chunk_info *bp;
 	void *p;
@@ -1247,22 +1299,21 @@ malloc_bytes(struct dir_info *d, size_t size)
 	j = i % MALLOC_BITS;
 	i /= MALLOC_BITS;
 	lp = &bp->bits[i];
-	/* potentially start somewhere in a short */
-	if (j > 0 && *lp >> j)
-		k = ffs(*lp >> j) + j;
-	else {
-		/* no bit halfway, go to next full short */
-		for (;;) {
-			if (*lp) {
-				k = ffs(*lp);
-				break;
-			}
-			if (++i >= bp->offset)
-				i = 0;
-			lp = &bp->bits[i];
-		}
+	/*
+	 * The free chunks of this short from j on, or else all of them
+	 * (OTTO FIX #46: the same choice, found with fewer steps).
+	 */
+	bits = *lp & (~0U << j);
+	if (bits == 0)
+		bits = *lp;
+	while (bits == 0) {	/* none: on to the next short */
+		if (++i >= bp->offset)
+			i = 0;
+		lp = &bp->bits[i];
+		bits = *lp;
 	}
-	*lp ^= 1 << --k;
+	k = __builtin_ffs(bits) - 1;
+	*lp ^= 1 << k;
 
 	/* If there are no more free, remove from free-list */
 	if (--bp->free == 0)
@@ -1364,9 +1415,10 @@ free_bytes(struct dir_info *d, struct region_info *r, void *ptr)
 
 	LIST_REMOVE(info, entries);
 
-	if (info->bucket == 0 && !mopts.malloc_freeunmap)
-		mprotect(info->page, MALLOC_PAGESIZE, PROT_READ | PROT_WRITE);
-	unmap(d, info->page, MALLOC_PAGESIZE, 0);
+	if (info->bucket == 0)
+		unmap_malloc0_page(d, info->page);	/* OTTO FIX (#45) */
+	else
+		unmap(d, info->page, MALLOC_PAGESIZE, 0);
 #ifdef MALLOC_STATS
 	if (r->f != NULL) {
 		unmap(d, r->f, MALLOC_PAGESIZE, MALLOC_PAGESIZE);
@@ -1645,13 +1697,21 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 	const char *func = argpool->func;
 
 	if (r == NULL) {
-		u_int i, nmutexes;
+		/*
+		 * OTTO FIX (#46): look first where this thread last found a
+		 * block of another pool: a thread that frees what another
+		 * one allocates usually frees many.
+		 */
+		u_int i, nmutexes, own = argpool->mutex;
+		u_int start = otto_last_found;
 
 		nmutexes = mopts.malloc_pool[1]->malloc_mt ?
 		    mopts.malloc_mutexes : 2;
-		for (i = 1; i < nmutexes; i++) {
-			u_int j = (argpool->mutex + i) & (nmutexes - 1);
+		for (i = 0; i < nmutexes; i++) {
+			u_int j = (start + i) & (nmutexes - 1);
 
+			if (j == own)
+				continue;
 			pool->active--;
 			_MALLOC_UNLOCK(pool_mutex(pool));
 			pool = mopts.malloc_pool[j];
@@ -1659,6 +1719,7 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 			pool->active++;
 			r = find(pool, p);
 			if (r != NULL) {
+				otto_last_found = j;
 				*saved_function = pool->func;
 				pool->func = func;
 				break;
@@ -1751,12 +1812,7 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 		if (mopts.malloc_guard) {
 			if (sz < mopts.malloc_guard)
 				wrterror(pool, "guard size");
-			if (!mopts.malloc_freeunmap) {
-				if (mprotect((char *)p + PAGEROUND(sz) -
-				    mopts.malloc_guard, mopts.malloc_guard,
-				    PROT_READ | PROT_WRITE))
-					wrterror(pool, "mprotect");
-			}
+			/* the guard page stays closed, see open_size() */
 			STATS_SUB(pool->malloc_guarded, mopts.malloc_guard);
 		}
 		unmap(pool, p, PAGEROUND(sz), clear ? argsz : 0);
@@ -2021,8 +2077,12 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 		} else if (rnewsz < roldsz) {
 			/* shrink number of pages */
 			if (mopts.malloc_guard) {
-				if (mprotect((char *)r->p + rnewsz -
-				    mopts.malloc_guard, mopts.malloc_guard,
+				char *guard = (char *)r->p + rnewsz -
+				    mopts.malloc_guard;
+
+				/* data until now; nothing opens it again */
+				memset(guard, 0, mopts.malloc_guard);
+				if (mprotect(guard, mopts.malloc_guard,
 				    PROT_NONE))
 					wrterror(pool, "mprotect");
 			}

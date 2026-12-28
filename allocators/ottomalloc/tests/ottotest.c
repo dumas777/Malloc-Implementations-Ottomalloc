@@ -52,6 +52,23 @@ void	otto_test_randmap_range(uintptr_t *);
 uintptr_t otto_test_randmap_window(void);
 void	otto_test_randmap_fail(int);
 void	otto_test_sealed_areas(uintptr_t *);
+/* overwrite this thread's pool number, as corruption might */
+void	otto_test_set_thread_pool(unsigned);
+/* how many pool locks have been taken so far */
+long	otto_test_locks(void);
+/*
+ * The library's next n mappings succeed and the ones after them fail (n < 0:
+ * none does), and its every mprotect() fails (1) or not (0), as when memory
+ * or the number of mappings runs out.
+ */
+void	otto_test_nomem(long, int);
+/*
+ * The slots in this thread's table of pages and large blocks, out[0], and
+ * how many of them are free, out[1].
+ */
+void	otto_test_table(size_t *);
+/* page i of this thread's cache of single pages, NULL past the last one */
+void	*otto_test_cached_page(int);
 
 #define TIMEOUT_SECS	60
 
@@ -2884,6 +2901,428 @@ struct test {
 	const char	*msg;		/* required in stderr for E_ABORT */
 };
 
+/* Does an access to p fault?  Tried in a child. */
+static int
+faults(volatile char *p)
+{
+	int status;
+	pid_t pid = fork();
+
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		no_core();
+		signal(SIGSEGV, SIG_DFL);
+		signal(SIGBUS, SIG_DFL);
+		p[0] = p[0];
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV ||
+	    WTERMSIG(status) == SIGBUS);
+}
+
+/*
+ * Which free chunk of a page malloc() returns is random: nobody can tell
+ * where the next block will be.  The free chunks are found in groups of 16
+ * (MALLOC_BITS): both the first group used on a page, and the first chunk
+ * used of a group, must differ.  By chance, 1 in 16 would be the lowest.
+ */
+static void
+t_chunk_choice_random(void)
+{
+	enum { GROUP = 16, PAGES = 24, CHUNK = 16 };
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), ngroups, i, c;
+	static uintptr_t page[2 * PAGES];
+	unsigned char *seen;
+	int n = 0, k, groups = 0, low_chunk = 0, low_group = 0;
+
+	ngroups = pg / CHUNK / GROUP;
+	seen = otto_calloc(2 * PAGES, ngroups);
+	CHECK(seen != NULL);
+	for (i = 0; i < PAGES * (pg / CHUNK); i++) {
+		uintptr_t p = (uintptr_t)otto_malloc(CHUNK);
+
+		CHECK(p != 0);
+		for (k = 0; k < n; k++)
+			if (page[k] == (p & ~(pg - 1)))
+				break;
+		c = (p & (pg - 1)) / CHUNK;
+		if (k == n) {
+			if (n == 2 * PAGES)
+				break;
+			page[n++] = p & ~(pg - 1);
+			low_group += c / GROUP == 0;
+		}
+		if (!seen[k * ngroups + c / GROUP]) {
+			seen[k * ngroups + c / GROUP] = 1;
+			groups++;
+			low_chunk += c % GROUP == 0;
+		}
+	}
+	if (low_chunk >= groups / 2 || low_group >= n / 2)
+		fprintf(stderr, "the lowest chunk came first in %d of %d "
+		    "groups, the lowest group in %d of %d pages\n", low_chunk,
+		    groups, low_group, n);
+	CHECK(n >= PAGES / 2 && low_chunk < groups / 2 && low_group < n / 2);
+}
+
+/*
+ * The guard page of a freed block stays closed while the block is in the
+ * page cache, small or big: until 2026-12-28 it was opened for as long as
+ * the block was there.
+ */
+static void
+t_guard_closed_in_cache(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t n[] = { 1, 3, 40 }, i;
+	char *p;
+
+	for (i = 0; i < 3; i++) {
+		p = otto_malloc(n[i] * pg);
+		CHECK(p != NULL && faults(p + n[i] * pg));
+		memset(p, 1, n[i] * pg);
+		otto_free(p);
+		CHECK(faults(p + n[i] * pg));
+	}
+}
+
+/*
+ * ... and is closed whenever a block is used, wherever it came from: new
+ * memory, the cache, the library's own old tables (which have no guard page
+ * and go to the cache too), or a block cut to an alignment.  All of the
+ * block itself must be usable, and calloc()'s zeroed.
+ */
+static void
+t_guard_after_reuse(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n, i;
+	static void *small[20000];
+	char *p;
+	int round;
+
+	for (i = 0; i < 20000; i++)	/* the tables grow, several times */
+		CHECK((small[i] = otto_malloc(pg)) != NULL);
+	for (i = 0; i < 20000; i++)
+		otto_free(small[i]);
+	for (round = 0; round < 3; round++)
+		for (n = 1; n <= 63; n = 2 * n + 1) {
+			p = round == 0 ? otto_malloc(n * pg) :
+			    round == 1 ? otto_calloc(n, pg) : NULL;
+			if (round == 2)
+				CHECK(otto_posix_memalign((void **)&p, 4 * pg,
+				    n * pg) == 0);
+			CHECK(p != NULL);
+			if (round == 1)
+				for (i = 0; i < n * pg; i++)
+					CHECK(p[i] == 0);
+			memset(p, 1, n * pg);
+			CHECK(faults(p + n * pg));
+			otto_free(p);
+		}
+}
+
+/*
+ * When realloc() shrinks a block in place, the page after the new end
+ * becomes its guard page.  The program's old bytes in it must go: the page
+ * stays closed until the block is unmapped, so nothing overwrites them.
+ */
+static void
+t_guard_shrink_cleared(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i;
+	char *p = otto_malloc(8 * pg), *q;
+
+	CHECK(p != NULL);
+	memset(p, 'S', 8 * pg);
+	q = otto_realloc(p, 5 * pg);
+	CHECK(q != NULL);
+	if (q != p)
+		skip("otto_realloc() does not shrink in place here");
+	CHECK(faults(q + 5 * pg));
+	CHECK(mprotect(q + 5 * pg, pg, PROT_READ | PROT_WRITE) == 0);
+	for (i = 0; i < pg; i++)
+		CHECK(q[5 * pg + i] != 'S');
+	for (i = 0; i < 5 * pg; i++)
+		CHECK(q[i] == 'S');
+}
+
+/*
+ * With option U and full junk (J), a reused block holds only the junk of
+ * new memory (0xdb), all of it: nothing of what was there before.  The page
+ * cache no longer fills such a block itself, since its caller does.
+ */
+static void
+t_reuse_all_junk(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n[] = { 1, 3, 40 }, i, j;
+	unsigned char *p;
+	int round;
+
+	for (round = 0; round < 6; round++)
+		for (i = 0; i < 3; i++) {
+			if (round % 2 == 0)
+				p = otto_malloc(n[i] * pg);
+			else
+				CHECK(otto_posix_memalign((void **)&p, 2 * pg,
+				    n[i] * pg) == 0);
+			CHECK(p != NULL);
+			for (j = 0; j < n[i] * pg; j++)
+				CHECK(p[j] == 0xdb);
+			memset(p, 'S', n[i] * pg);
+			otto_free(p);
+		}
+}
+
+/* With JJ the junk covers a freed block to its last byte, and is checked. */
+static void
+t_uaf_write_JJ(void)
+{
+	size_t sz = 40 * (size_t)sysconf(_SC_PAGESIZE);
+	char *p = otto_malloc(sz);
+	int i;
+
+	CHECK(p != NULL);
+	otto_free(p);
+	p[sz - 1] = 1;
+	for (i = 0; i < 64; i++)
+		(void)otto_malloc(sz);
+}
+
+/*
+ * A block of another thread's pool: findpool() starts where it found the
+ * last one, since a thread that frees what another one allocates usually
+ * frees many.  So after the first free of an owner's blocks, each looks
+ * into one other pool.  Two owners: their pools differ, so in a fixed order
+ * at most one of them can be the first.  Taking turns, every block must
+ * still be found, in any pool.  Counted by the locks taken: one for the
+ * thread's own pool, and one for each other pool searched.
+ */
+#define FOREIGN	64
+static void *foreign[2][FOREIGN];
+
+static void *
+alloc_foreign(void *arg)
+{
+	int i;
+
+	for (i = 0; i < FOREIGN; i++)
+		CHECK((((void **)arg)[i] = otto_malloc(100 + i * 100)) != NULL);
+	return NULL;
+}
+
+static void
+t_findpool_last(void)
+{
+	pthread_t t;
+	long before, tries;
+	int i, j, n;
+
+	otto_free(otto_malloc(1));
+	n = otto_test_pool_count();
+	if (n < 4)
+		skip("too few pools for three threads with one each");
+	for (i = 0; i < 2; i++) {
+		CHECK(pthread_create(&t, NULL, alloc_foreign, foreign[i]) == 0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+	for (j = 0; j < 2; j++) {
+		otto_free(foreign[j][0]);
+		before = otto_test_locks();
+		for (i = 1; i < FOREIGN / 2; i++)
+			otto_free(foreign[j][i]);
+		tries = otto_test_locks() - before - (FOREIGN / 2 - 1);
+		if (tries != FOREIGN / 2 - 1)
+			fprintf(stderr, "%d blocks of one owner: %ld pools "
+			    "searched\n", FOREIGN / 2 - 1, tries);
+		CHECK(tries == FOREIGN / 2 - 1);
+	}
+	for (i = FOREIGN / 2; i < FOREIGN; i++)
+		for (j = 0; j < 2; j++) {
+			before = otto_test_locks();
+			otto_free(foreign[j][i]);
+			tries = otto_test_locks() - before - 1;
+			CHECK(tries >= 1 && tries < n);
+		}
+}
+
+/*
+ * A thread keeps its pool's number in memory a program may overwrite: one
+ * out of range must stop the program, not index past the pool table.
+ */
+static void
+t_thread_pool_range(void)
+{
+	otto_free(otto_malloc(1));
+	otto_test_set_thread_pool(otto_test_pool_count());
+	otto_free(otto_malloc(1));
+}
+
+/*
+ * The table of pages and large blocks is at most half full: fuller, the
+ * linear probing in it walks long runs.
+ */
+static void
+t_table_half_full(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), t[2];
+	int i;
+
+	for (i = 0; i < 3000; i++) {
+		CHECK(otto_malloc(pg) != NULL);
+		otto_test_table(t);
+		if (t[1] + 1 < t[0] / 2)
+			fprintf(stderr, "%zu of %zu slots free\n", t[1], t[0]);
+		CHECK(t[1] + 1 >= t[0] / 2);
+	}
+}
+
+/*
+ * OTTO FIX (#44): malloc(0) crashed when memory ran out.  Its page is made
+ * inaccessible before the page's record is made; when that failed, the page
+ * went to the cache, which writes junk to it.  One child for each number of
+ * mappings that may still succeed, so that each step fails in one of them.
+ */
+static void
+t_malloc0_nomem(void)
+{
+	int bad = 0, status;
+	long n, i;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));	/* set up first */
+	for (n = 0; n < 24; n++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			otto_test_nomem(n, 0);
+			for (i = 0; otto_malloc(0) != NULL; i++)
+				CHECK(i < 10000000);
+			CHECK(errno == ENOMEM);
+			/* and it recovers */
+			otto_test_nomem(-1, 0);
+			for (i = 0; i < 1000; i++)
+				CHECK(otto_malloc(0) != NULL && otto_malloc(100) != NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (WIFSIGNALED(status))
+			fprintf(stderr, "%ld mappings, then none: malloc(0) "
+			    "died of signal %d\n", n, WTERMSIG(status));
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			bad++;
+	}
+	CHECK(bad == 0);
+}
+
+/*
+ * OTTO FIX (#45): the results of mprotect() were ignored.  Freeing the last
+ * block of a page of malloc(0) opens the page for the cache; when that
+ * failed, writing the junk crashed.
+ */
+static void
+t_malloc0_reopen_fails(void)
+{
+	static void *p[5000];
+	int i;
+
+	for (i = 0; i < 5000; i++)
+		CHECK((p[i] = otto_malloc(0)) != NULL);
+	otto_test_nomem(-1, 1);
+	for (i = 0; i < 5000; i++)
+		otto_free(p[i]);
+	otto_test_nomem(-1, 0);
+	for (i = 0; i < 5000; i++)
+		CHECK((p[i] = otto_malloc(1 + i % 100)) != NULL);
+}
+
+/*
+ * ... and with option U, a block that could not be made inaccessible
+ * stayed in the cache, open: a use after free went unnoticed.
+ */
+static void
+t_close_fails(void)
+{
+	size_t sz = 3 * (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = otto_malloc(sz);
+
+	CHECK(p != NULL);
+	memset((char *)p, 1, sz);
+	otto_test_nomem(-1, 1);
+	otto_free((char *)p);
+	otto_test_nomem(-1, 0);
+	fprintf(stderr, "read after free: %d\n", p[0]);
+}
+
+/*
+ * ... and so did the spare pages mapped along with a new one.  A thread that
+ * starts gets a pool nobody has used, so its first block brings such pages.
+ * Look at what the cache holds, not at the addresses near the block: pages
+ * given back may be in use again at once, for something else.
+ */
+static void *
+close_fails_fresh(void *arg)
+{
+	int i, noprot = *(int *)arg;
+	void *q;
+
+	otto_test_nomem(-1, noprot);
+	CHECK(otto_malloc(100) != NULL);
+	otto_test_nomem(-1, 0);
+	for (i = 0; i < 8 && (q = otto_test_cached_page(i)) != NULL; i++)
+		CHECK(faults(q));
+	if (!noprot)
+		CHECK(i == 8);		/* there are such pages */
+	return arg;
+}
+
+static void
+t_close_fails_fresh(void)
+{
+	pthread_t t;
+	int noprot;
+
+	otto_free(otto_malloc(1));
+	for (noprot = 0; noprot < 2; noprot++) {
+		CHECK(pthread_create(&t, NULL, close_fails_fresh, &noprot) ==
+		    0);
+		CHECK(pthread_join(t, NULL) == 0);
+	}
+}
+
+/*
+ * ... and a cached block that could not be opened again was returned
+ * closed.  It must be NULL, and the block must still be good afterwards.
+ */
+static void
+t_open_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	char *p, *q;
+	int i;
+
+	otto_free(otto_malloc(1));
+	/* a page of chunks, the small cache, the big one */
+	for (i = 0; i < 3; i++) {
+		sz = i == 0 ? 100 : i == 1 ? 3 * pg : 40 * pg;
+		p = otto_malloc(3 * pg);
+		q = otto_malloc(40 * pg);
+		CHECK(p != NULL && q != NULL);
+		otto_free(p);
+		otto_free(q);
+		otto_test_nomem(-1, 1);
+		errno = 0;
+		while ((p = otto_malloc(sz)) != NULL && sz < pg)
+			memset(p, 1, sz);	/* from pages open already */
+		CHECK(p == NULL && errno == ENOMEM);
+		otto_test_nomem(-1, 0);
+		p = otto_malloc(sz);
+		CHECK(p != NULL);
+		memset(p, 1, sz);
+		otto_free(p);
+	}
+}
+
 #define OPT(o)	"OTTO_MALLOC_OPTIONS=" o
 
 static const struct test tests[] = {
@@ -3087,6 +3526,26 @@ static const struct test tests[] = {
 	{ "uaf_write",		t_uaf_write,		OPT("F"), E_ABORT,
 	    "write to free mem" },
 	{ "guard_page",		t_guard_page,		OPT("G"), E_SEGV, NULL },
+	{ "chunk_choice_random", t_chunk_choice_random,	NULL,	E_OK, NULL },
+	{ "guard_closed_in_cache", t_guard_closed_in_cache, OPT("G"), E_OK,
+	    NULL },
+	{ "guard_after_reuse",	t_guard_after_reuse,	OPT("G"), E_OK, NULL },
+	{ "guard_after_reuse_GU", t_guard_after_reuse,	OPT("GU"), E_OK, NULL },
+	{ "guard_after_reuse_GUJ", t_guard_after_reuse,	OPT("GUJ"), E_OK, NULL },
+	{ "guard_shrink_cleared", t_guard_shrink_cleared, OPT("G"), E_OK, NULL },
+	{ "reuse_all_junk_UJ",	t_reuse_all_junk,	OPT("UJ"), E_OK, NULL },
+	{ "reuse_all_junk_GUJ",	t_reuse_all_junk,	OPT("GUJ"), E_OK, NULL },
+	{ "uaf_write_JJ",	t_uaf_write_JJ,		OPT("JJ"), E_ABORT,
+	    "write to free mem" },
+	{ "findpool_last",	t_findpool_last,	NULL,	E_OK, NULL },
+	{ "thread_pool_range",	t_thread_pool_range,	NULL,	E_ABORT,
+	    "bad pool index" },
+	{ "table_half_full",	t_table_half_full,	NULL,	E_OK, NULL },
+	{ "malloc0_nomem",	t_malloc0_nomem,	NULL,	E_OK, NULL },
+	{ "malloc0_reopen_fails", t_malloc0_reopen_fails, NULL,	E_OK, NULL },
+	{ "close_fails",	t_close_fails,		OPT("U"), E_SEGV, NULL },
+	{ "close_fails_fresh",	t_close_fails_fresh,	OPT("U"), E_OK, NULL },
+	{ "open_fails",		t_open_fails,		OPT("U"), E_OK, NULL },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
 	    "out of memory" },
 	{ "legacy_env_ignored",	t_legacy_env_ignored,	"MALLOC_OPTIONS=X",
