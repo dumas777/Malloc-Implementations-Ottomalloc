@@ -40,6 +40,9 @@ A4_CFLAGS !=	[ -z "$(ARC4RANDOM)" ] || \
 		echo "-I$(ARC4RANDOM)/include -DOTTO_EXTERNAL_ARC4RANDOM"
 A4_LIBS !=	[ -z "$(ARC4RANDOM)" ] || \
 		echo "-L$(ARC4RANDOM) -larc4random -Wl,-rpath,$(ARC4RANDOM)"
+# The same, linked in.  The shared one registers its fork handlers before any of
+# the program's; with this one ottomalloc's can be the first (fork_signal_late).
+A4_ARCHIVE !=	[ -z "$(ARC4RANDOM)" ] || echo "$(ARC4RANDOM)/libarc4random.a"
 # getentropy(3), for the random bytes of fork children (OTTO FIX #37):
 # declared in <unistd.h> or <sys/random.h>.  Without it they come from
 # arc4random(3) there too.
@@ -50,6 +53,13 @@ ENTROPY_CFLAGS != printf '%s\n' '\#define _GNU_SOURCE' '\#include <unistd.h>' \
 		    $(CC) -Werror=implicit-function-declaration -x c \
 		    -o otto_entprobe.out - >/dev/null 2>&1 && \
 		    echo -DOTTO_HAVE_GETENTROPY; rm -f otto_entprobe.out
+# send(2) without waiting, for the message of an error when stderr is a socket
+# (OTTO FIX #85).  In libsocket on illumos: then it goes without.
+SEND_CFLAGS !=	printf '%s\n' '\#include <sys/socket.h>' 'int main(void)' \
+		    '{ return send(2, "", 0, MSG_DONTWAIT | MSG_NOSIGNAL) < 0; }' | \
+		    $(CC) -Werror=implicit-function-declaration -x c \
+		    -o otto_sendprobe.out - >/dev/null 2>&1 && \
+		    echo -DOTTO_HAVE_SEND; rm -f otto_sendprobe.out
 # GNU/Hurd's own calls to read a device: getentropy() there may hang in a
 # fork child (OTTO FIX #39).
 HURD_CFLAGS !=	printf '%s\n' '\#define _GNU_SOURCE' '\#include <hurd.h>' \
@@ -69,6 +79,7 @@ QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
 		-Icompat $(QUEUE_CFLAGS) $(ENTROPY_CFLAGS) $(HURD_CFLAGS) \
+		$(SEND_CFLAGS) \
 		$(A4_CFLAGS) $(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
@@ -90,6 +101,14 @@ HARDEN_LDFLAGS != for f in -Wl,-z,relro -Wl,-z,now; do \
 		    echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f -x c \
 		    -o otto_ldprobe.out - >/dev/null 2>&1 && printf '%s ' "$$f"; \
 		done; rm -f otto_ldprobe.out
+# OTTO FIX (#78): the shared library stays loaded after dlclose().  Unloading it
+# while another thread is inside fork() cannot be made safe (SECURITY_REVIEW.md).
+# Where the linker takes the flag; tests/dlclose_test says what the system does
+# with it.  A plugin that has libottomalloc.a linked in needs the flag itself.
+NODELETE_LDFLAGS != f=-Wl,-z,nodelete; \
+		echo 'int otto_x;' | $(CC) $(LDFLAGS) -shared -fPIC $$f -x c \
+		-o otto_ldprobe.out - >/dev/null 2>&1 && echo "$$f"; \
+		rm -f otto_ldprobe.out
 # Where the stack protector links only when the flag is also given at link
 # time (Solaris: __stack_chk_fail is in libssp, which gcc and clang then
 # add), every link that takes the library's objects gets it too.  Programs
@@ -138,8 +157,8 @@ libottomalloc.a: ottomalloc.o
 	$(AR) rcs $@ ottomalloc.o
 
 libottomalloc.so: ottomalloc.o otto_exports.map otto_exports.sym
-	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
-	    -shared -o $@ ottomalloc.o $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(NODELETE_LDFLAGS) \
+	    $(OTTO_EXPORT_LDFLAGS) -shared -o $@ ottomalloc.o $(LIBS)
 
 # The library's exports, enforced by the linker as well as by visibility
 # (OTTO FIX #31): a toolchain can link objects of its own into every
@@ -189,7 +208,8 @@ TEST_NOCONF =	-UOTTO_MALLOC_CONF \
 tests/ottomalloc_conf.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
-	    -DOTTO_MALLOC_CONF='"$(TEST_CONF)"' -c ottomalloc.c -o $@
+	    -DOTTO_MALLOC_CONF='"$(TEST_CONF)"' -DOTTO_TEST_SETID \
+	    -c ottomalloc.c -o $@
 
 tests/ottomalloc_wrongpage.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) \
@@ -201,13 +221,18 @@ tests/ottomalloc_hooks.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_TEST_HOOKS \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
-tests/ottotest: tests/ottotest.c tests/no_core.h tests/ottomalloc_hooks.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
+tests/ottotest: tests/ottotest.c tests/no_core.h tests/raw_fork.h tests/ottomalloc_hooks.o
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hooks.o \
-	    $(LIBS)
+	    $(A4_ARCHIVE) -lpthread $(HARDEN_LINK)
 
 tests/opts_global: tests/opts_global.c tests/no_core.h ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/opts_global.c ottomalloc.o $(LIBS)
+
+# linked with the library: its calls must not reach the program's functions
+tests/own_names: tests/own_names.c tests/no_core.h tests/ottomalloc_hooks.o
+	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/own_names.c \
+	    tests/ottomalloc_hooks.o $(LIBS)
 
 tests/conf_test: tests/conf_test.c tests/no_core.h tests/ottomalloc_conf.o
 	$(CC) $(CFLAGS) -Wall -DOTTO_MALLOC_CONF='"$(TEST_CONF)"' -o $@ \
@@ -233,9 +258,9 @@ tests/ottomalloc_pattern.o: $(SRCS)
 	    -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
-tests/ottotest_pattern: tests/ottotest.c tests/no_core.h \
+tests/ottotest_pattern: tests/ottotest.c tests/no_core.h tests/raw_fork.h \
 	    tests/ottomalloc_pattern.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -o $@ tests/ottotest.c \
 	    tests/ottomalloc_pattern.o \
 	    $(LIBS)
 
@@ -248,13 +273,37 @@ tests/ottomalloc_hintonly.o: $(SRCS)
 	    -UOTTO_HAVE_GETENTROPY -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
-tests/ottotest_hintonly: tests/ottotest.c tests/no_core.h \
+tests/ottotest_hintonly: tests/ottotest.c tests/no_core.h tests/raw_fork.h \
 	    tests/ottomalloc_hintonly.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hintonly.o $(LIBS)
 
-tests/dlclose_test: tests/dlclose_test.c
-	$(CC) $(CFLAGS) -Wall -o $@ tests/dlclose_test.c
+# asked by ottotest when a fork() inside fork() hangs
+tests/fork_handler_control: tests/fork_handler_control.c
+	$(CC) $(CFLAGS) -Wall -o $@ tests/fork_handler_control.c $(LIBS)
+
+tests/dlclose_test: tests/dlclose_test.c tests/no_core.h libottomalloc.so \
+	    tests/libotto_plugin.so tests/libctl_stays.so tests/libctl_goes.so
+	$(CC) $(CFLAGS) -Wall -o $@ tests/dlclose_test.c -lpthread
+
+# what a plugin is to dlclose() that has the static library linked in, but was
+# not linked with -z nodelete: it goes away
+tests/libotto_plugin.so: ottomalloc.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ ottomalloc.o $(LIBS)
+
+# dlclose_test's controls.  The first tries the flag itself, not
+# $(NODELETE_LDFLAGS): with a library that lacks the flag by mistake, the test
+# must fail, not be skipped.
+tests/libctl_stays.so: tests/dlclose_control.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -fPIC -Wl,-z,nodelete -o $@ \
+	    tests/dlclose_control.c 2>/dev/null || \
+	    $(CC) $(CFLAGS) $(LDFLAGS) -shared -fPIC -o $@ \
+	    tests/dlclose_control.c
+tests/libctl_goes.so: tests/dlclose_control.c
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -fPIC -o $@ tests/dlclose_control.c
+
+tests/dlopen_fork_test: tests/dlopen_fork_test.c
+	$(CC) $(CFLAGS) -fno-builtin -Wall -o $@ tests/dlopen_fork_test.c
 
 # manual (needs root): see tests/suid.c.  tests/suid_check is the same
 # program, which make test runs unprivileged (tests/check_suid.sh).
@@ -267,13 +316,16 @@ tests/suid tests/suid_check: tests/suid.c ottomalloc.o
 tests/libotto_leak.so: ottomalloc.o otto_exports.map otto_exports.sym
 	echo 'int otto_export_leak = 1;' | $(CC) $(CFLAGS) -fPIC -x c -c - \
 	    -o tests/export_leak.o
-	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(OTTO_EXPORT_LDFLAGS) \
-	    -shared -o $@ ottomalloc.o tests/export_leak.o $(LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(HARDEN_LDFLAGS) $(NODELETE_LDFLAGS) \
+	    $(OTTO_EXPORT_LDFLAGS) -shared -o $@ ottomalloc.o \
+	    tests/export_leak.o $(LIBS)
 
 TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/opts_global \
-		tests/conf_test tests/pagesize_test tests/dlclose_test \
-		tests/suid_check
+		tests/conf_test tests/own_names tests/pagesize_test \
+		tests/dlclose_test \
+		tests/suid_check tests/fork_handler_control \
+		tests/dlopen_fork_test
 
 # short runs of make fuzz-nomem's fuzzer under these options
 TEST_NOMEM_OPTS = none G CFGSU
@@ -310,6 +362,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	    printf '%-24s ok\n' runner_unknown_name; fi; \
 	./tests/opts_global || rc=1; \
 	./tests/conf_test || rc=1; \
+	./tests/own_names || rc=1; \
 	sh tests/check_pagesize.sh tests/pagesize_test || rc=1; \
 	sh tests/check_suid.sh ./tests/suid_check || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libottomalloc.so || rc=1; \
@@ -321,6 +374,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	sh tests/check_branch.sh libottomalloc.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
+	./tests/dlopen_fork_test || rc=1; \
 	static_runs=1; \
 	if echo 'int main(void) { return 0; }' | $(CC) $(CFLAGS) -static \
 	    -x c -o otto_probe_static.out - $(LIBS) > /dev/null 2>&1 && \
@@ -479,9 +533,10 @@ clean:
 	    tests/fuzz_ops_nomem tests/fuzz_ops_nomem_san tests/ottomalloc_nomem.o \
 	    tests/ottomalloc_nomem_san.o tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
-	    otto_hurdprobe.out \
+	    otto_hurdprobe.out otto_sendprobe.out \
 	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
 	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
+	    tests/libotto_plugin.so tests/libctl_stays.so tests/libctl_goes.so \
 	    tests/entry_marks \
 	    $(TESTS) tests/suid $(TEST_CONF)
 	rm -f tests/install-tmp/in-use tests/install-tmp/log \

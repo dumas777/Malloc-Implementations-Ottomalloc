@@ -14,12 +14,17 @@
 #ifndef _REENTRANT
 #define _REENTRANT		/* illumos: an errno for each thread */
 #endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE		/* Linux: unshare() */
+#endif
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #if defined(__linux__)
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
 #include <errno.h>
@@ -27,7 +32,11 @@
 #include <poll.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +48,7 @@
 
 #include "../ottomalloc.h"
 #include "no_core.h"
+#include "raw_fork.h"
 
 /* test hooks, in the test builds only (-DOTTO_TEST_HOOKS) */
 uint32_t otto_test_uniform(uint32_t);
@@ -50,22 +60,64 @@ int	otto_test_pool_count(void);
 int	otto_test_thread_pool(void);
 void	otto_test_set_pool_index(int, int);
 void	otto_malloc_lock(int);		/* hidden, but linked in */
+void	otto_malloc_unlock(int);
 int	otto_test_randmap_on(void);
 void	otto_test_randmap_range(uintptr_t *);
 uintptr_t otto_test_randmap_window(void);
 void	otto_test_randmap_fail(int);
 void	otto_test_sealed_areas(uintptr_t *);
+void	otto_test_conceal_records(void *, uintptr_t *);
 /* overwrite this thread's pool number, as corruption might */
 void	otto_test_set_thread_pool(unsigned);
 /* how many pool locks have been taken so far */
 long	otto_test_locks(void);
 /*
+ * Taking the lock of pool n (-1: the one that setup takes) fails, once.  And f
+ * runs at this thread's n-th moment from now (0: no more): there is one before
+ * and one after every time the library takes or releases a lock.
+ */
+void	otto_test_lock_fails(int);
+void	otto_test_at_moment(long, void (*)(void));
+/* overwrite this thread's count of unused random bytes from the kernel */
+void	otto_test_spoil_kleft(size_t);
+/*
+ * f runs whenever the library is about to sleep in this thread (NULL: nothing
+ * does); and the system refuses to signal a thread (1), or this process (2).
+ */
+void	otto_test_on_sleep(void (*)(void));
+void	otto_test_refuse_signals(int, int);
+void	otto_test_no_abort(int);
+void	otto_test_refuse_mask(void);	/* one pthread_sigmask() fails */
+/*
+ * Random bytes, as malloc.c gets them; f runs once, as a signal handler may,
+ * while this thread takes some that the kernel gave (fork children only); and
+ * how many the pools and this thread have, not used yet.
+ */
+void	otto_test_random(void *, size_t);
+void	otto_test_in_random(void (*)(void));
+size_t	otto_test_unused_random(void);
+int	otto_test_holds_lock(void);	/* whether this thread does */
+/* the library's destructor, as exit() runs it, and dlclose() of a plugin */
+void	otto_test_fini(void);
+/*
+ * As in a static program whose threads library was not ready yet when the
+ * library's constructor ran: the fork handlers are still to be registered.
+ */
+void	otto_test_handlers_pending(void);
+/* the threads library is not ready yet (1), as in such a program, or is (0) */
+void	otto_test_threads_late(int);
+/* whether a constructor of the library with priority 102 has run */
+int	otto_test_early_constructor(void);
+/*
  * The library's next n mappings succeed and the ones after them fail (n < 0:
  * none does), and its every mprotect() (1), munmap() (2) or both (3) fail or
  * not (0), as when memory or the number of mappings runs out.  With 4 the
- * mappings fail with EAGAIN, as Linux says when no more may be locked.
+ * mappings fail with EAGAIN, as Linux says when no more may be locked.  8:
+ * there is no memory for a larger table of pages and large blocks.
  */
 void	otto_test_nomem(long, int);
+/* how many mappings the library has made so far */
+long	otto_test_mmaps(void);
 /*
  * The slots in this thread's table of pages and large blocks, out[0], and
  * how many of them are free, out[1].
@@ -73,12 +125,32 @@ void	otto_test_nomem(long, int);
 void	otto_test_table(size_t *);
 /* page i of this thread's cache of single pages, NULL past the last one */
 void	*otto_test_cached_page(int);
+/*
+ * All the memory that belongs to a block, from out[0] to out[1] (0: there is
+ * no such block), and what a canary would be at an address (-1: none).
+ */
+int	otto_test_extent(void *, uintptr_t *);
+int	otto_test_canary(const void *);
+/*
+ * Is this a set-ID program?  1, 0, or -1: cannot tell.  Sets *auxv if it was
+ * getauxval() that said so.
+ */
+int	otto_test_issetugid(int *auxv);
+/*
+ * What is left of the range out[0] to out[1] for random placement if the
+ * data segment may grow by lim from brk0; the same for a stack that holds the
+ * address here and may grow by gap.
+ */
+void	otto_test_data_cut(uintptr_t *, uintptr_t brk0, uintptr_t lim);
+void	otto_test_stack_cut(uintptr_t *, uintptr_t here, uintptr_t gap);
 
 #define TIMEOUT_SECS	60
 
 static int failures;
 static const char *self_path;	/* argv[0] */
 #define PRINT_POOL	"--pool"	/* argv[1]: write this thread's pool */
+#define PRINT_ENV	"--env"		/* ... print OTTO_MALLOC_OPTIONS */
+#define TRY_X		"--x"		/* ... abort if option X is on */
 
 #define CHECK(cond) do {						\
 	if (!(cond)) {							\
@@ -186,8 +258,6 @@ t_alloc_after_destructor(void)
 	late_check_armed = 1;
 	exit(3);			/* 3 if late_check never ran */
 }
-
-static volatile int busy_stop;
 
 static void *
 busy(void *arg)
@@ -2810,7 +2880,7 @@ kernel_can_seal(void)
  * made writable.  With FreeBSD's PROT_MAX the options page cannot be
  * made writable again, nor the cache arrays executable.  Linux's mseal
  * also forbids unmapping, so there only the pool block is sealed (the
- * options page is in the library's data, which dlclose() unmaps).
+ * options page is in the library's data, which dlclose() of a plugin unmaps).
  */
 /*
  * Can the protection of the page at p, which is read/write, still be
@@ -3805,32 +3875,37 @@ t_free_hides_canary_large(void)
 }
 
 /*
- * OTTO FIX (#50): a block resized to just under a page starts where its page does, but
- * free() takes it for one that is shifted to the page's end, which has no
- * canary.  realloc() wrote one all the same: free() neither checked it nor
- * removed it, and the next owner could read it.  What lies behind such a
- * block must be all the same: junk, or the program's own old bytes.
+ * OTTO FIX (#50): a block resized to just under a page starts where its page
+ * does, but counts as shifted to the page's end.  realloc() wrote a canary
+ * behind it, and free() neither checked nor removed it: the next owner could
+ * read it.  Such blocks have a canary since #67; none may be left after free().
  */
 static void
 t_realloc_page_no_canary(void)
 {
-	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, other;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, same;
 	size_t from[3] = { pg, pg / 4 * 3, pg - 1 };
-	unsigned char *p;
+	unsigned char canary[15];
+	volatile unsigned char *p;
 
 	for (i = 0; i < 3; i++) {
 		p = otto_malloc(from[i]);
 		CHECK(p != NULL);
-		memset(p, 0x11, from[i]);
-		p = otto_realloc(p, sz);
+		memset((void *)p, 0x11, from[i]);
+		p = otto_realloc((void *)p, sz);
 		CHECK(p != NULL && p[0] == 0x11 && p[pg / 4 * 3 - 1] == 0x11);
-		for (other = 0, j = sz + 1; j < pg; j++)
-			other += p[j] != p[sz];
-		if (other > 1)
-			fprintf(stderr, "a canary behind a block of %zu bytes "
-			    "that had %zu\n", sz, from[i]);
-		CHECK(other <= 1);
-		otto_free(p);
+		for (j = 0; j < sizeof(canary); j++)
+			canary[j] = p[sz + j];
+		otto_free((void *)p);
+		if (faults((volatile char *)p))
+			skip("freed memory is out of reach here");
+		for (same = 0, j = 0; j < sizeof(canary); j++)
+			same += p[sz + j] == canary[j];
+		if (same >= sizeof(canary) / 2)
+			fprintf(stderr, "the canary of a block of %zu bytes "
+			    "that had %zu is readable after free()\n", sz,
+			    from[i]);
+		CHECK(same < sizeof(canary) / 2);
 	}
 }
 
@@ -3846,6 +3921,4004 @@ t_double_free_canary(void)
 
 	otto_free(p);
 	otto_free(p);
+}
+
+/*
+ * OTTO FIX (#56): where addresses have 39 bits, a limit on the data segment
+ * that is larger than that left nothing to place mappings at random in, and
+ * option M was off without a word.
+ */
+static void
+t_data_limit(void)
+{
+	const uintptr_t g = (uintptr_t)1 << 30;
+	uintptr_t r[2] = { 4 * g, 256 * g - g / 16 };
+
+	otto_test_data_cut(r, 5 << 20, 300 * g);		/* not PIE */
+	if (r[1] <= r[0] || r[1] - r[0] < 32 * g)
+		fprintf(stderr, "%ld GiB of 252 are left\n",
+		    r[1] > r[0] ? (long)((r[1] - r[0]) / g) : 0L);
+	CHECK(r[1] > r[0] && r[1] - r[0] >= 32 * g);
+	r[0] = 4 * g;
+	r[1] = 256 * g - g / 16;
+	otto_test_data_cut(r, 170 * g, 1000 * g);	/* PIE */
+	CHECK(r[1] > r[0] && r[1] - r[0] >= 32 * g);
+	/* where there is room for all of it, none of it is used */
+	r[0] = 4 * g;
+	r[1] = 131072 * g;
+	otto_test_data_cut(r, 8 * g, 1000 * g);
+	CHECK(r[0] >= 1008 * g && r[1] == 131072 * g);
+	CHECK(r[0] <= 1009 * g);	/* and no more than that is taken */
+	r[0] = 4 * g;
+	r[1] = 131072 * g;
+	otto_test_data_cut(r, 1 * g, 2 * g);		/* below the range */
+	CHECK(r[0] == 4 * g && r[1] == 131072 * g);
+}
+
+/*
+ * OTTO FIX (#60): a stack that began in the last 64 MiB below the top of the
+ * range was taken to be outside, and its growth space was not kept free.
+ */
+static void
+t_stack_cut(void)
+{
+	const uintptr_t m = (uintptr_t)1 << 20, g = m << 10, top = 131072 * g;
+	const uintptr_t grow = 8 * g;
+	uintptr_t at[5], r[2];
+	int i, bad = 0;
+
+	at[0] = top - 2 * m;		/* above the range, which ends here */
+	at[1] = top - 64 * m;
+	at[2] = top - 70 * m;		/* in it, near its end */
+	at[3] = 60000 * g;		/* in it */
+	at[4] = 100 * g;		/* in it, near its start */
+	for (i = 0; i < 5; i++) {
+		r[0] = 4 * g;
+		r[1] = top - 64 * m;
+		otto_test_stack_cut(r, at[i], grow);
+		if (r[1] <= r[0] || !(r[1] <= at[i] - grow || r[0] > at[i])) {
+			fprintf(stderr, "stack at %#lx: the range is "
+			    "%#lx..%#lx\n", (unsigned long)at[i],
+			    (unsigned long)r[0], (unsigned long)r[1]);
+			bad++;
+		}
+		CHECK(r[1] <= r[0] || r[1] - r[0] > 50000 * g);
+	}
+	CHECK(bad == 0);
+	/* a stack below the range costs nothing, nor one far above it */
+	r[0] = 200 * g;
+	r[1] = 1000 * g;
+	otto_test_stack_cut(r, 150 * g, grow);
+	otto_test_stack_cut(r, 2000 * g, grow);
+	CHECK(r[0] == 200 * g && r[1] == 1000 * g);
+	/*
+	 * Where addresses have 38 or 39 bits (riscv64, aarch64), a high limit
+	 * on the stack's size must not take all of the range, nor nearly all
+	 * of it, nor together with one on the data segment.
+	 */
+	for (i = 38; i <= 39; i++) {
+		uintptr_t end = ((uintptr_t)1 << i) - g, lim;
+
+		for (lim = 8 * g; lim <= 1024 * g; lim += g / 2) {
+			r[0] = 4 * g;
+			r[1] = end;
+			otto_test_stack_cut(r, end + 700 * m, lim);
+			if (r[1] > r[0] && r[1] - r[0] >= (end - 4 * g) / 2 - g)
+				otto_test_data_cut(r, 5 << 20, 1000 * g);
+			if (r[1] > r[0] && r[1] - r[0] >= (end - 4 * g) / 4 - g)
+				continue;
+			fprintf(stderr, "%d bits, a stack of up to %lu MiB: "
+			    "the range is %#lx..%#lx\n", i,
+			    (unsigned long)(lim / m), (unsigned long)r[0],
+			    (unsigned long)r[1]);
+			CHECK(0);
+		}
+	}
+}
+
+/*
+ * A page for small blocks at hand (in the cache), but no memory for the
+ * records of its blocks: malloc() fails, and the page goes back.  (Not with
+ * S, which has no cache, nor with G, where a block of a page takes two.)
+ */
+static void
+t_chunk_info_nomem(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	void *p[40], *q;
+	int i;
+
+	otto_free(otto_malloc(1));
+	/* a pool that has made no small block yet */
+	otto_test_set_thread_pool(otto_test_thread_pool() == 3 ? 4 : 3);
+	for (i = 0; i < 40; i++)
+		CHECK((p[i] = otto_malloc(pg)) != NULL);
+	for (i = 0; i < 40; i++)
+		otto_free(p[i]);
+	CHECK(otto_test_cached_page(0) != NULL);
+	otto_test_nomem(0, 0);
+	for (i = 0; i < 100; i++) {
+		errno = 0;
+		q = otto_malloc(16 + 16 * (i % 8));
+		CHECK(q == NULL && errno == ENOMEM);
+	}
+	otto_test_nomem(-1, 0);
+	CHECK(otto_test_cached_page(0) != NULL);
+	CHECK((q = otto_malloc(16)) != NULL);
+	memset(q, 1, 16);
+	otto_free(q);
+}
+
+/*
+ * OTTO FIX (#59): with no memory for a larger table of pages and large blocks,
+ * malloc() failed when half of the old one was in use, and each failed call
+ * for a small block lost the record of its page: a program that tried again
+ * and again used up all the memory that was left.
+ */
+static void
+t_table_nomem(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), t[2];
+	long i, n, before, fails = 0;
+
+	otto_free(otto_malloc(1));
+	otto_test_nomem(-1, 8);
+	for (i = 0; otto_malloc(pg) != NULL; i++)
+		CHECK(i < 1000000);
+	CHECK(errno == ENOMEM);
+	otto_test_table(t);
+	if (t[1] * 4 > t[0])
+		fprintf(stderr, "%zu of %zu slots were still free\n", t[1],
+		    t[0]);
+	CHECK(t[1] * 4 <= t[0]);
+	/* each of the four lists of pages is full only after some more tries */
+	for (i = n = 0; n < 1000; i++) {
+		n = otto_malloc(1) != NULL ? 0 : n + 1;
+		CHECK(i < 10000000);
+	}
+	before = otto_test_mmaps();
+	for (i = 0; i < 50000; i++)
+		fails += otto_malloc(1) == NULL;
+	CHECK(fails == 50000);
+	if (otto_test_mmaps() - before > 1)
+		fprintf(stderr, "50000 failed calls made %ld mappings\n",
+		    otto_test_mmaps() - before);
+	CHECK(otto_test_mmaps() - before <= 1);
+	/* and it recovers */
+	otto_test_nomem(-1, 0);
+	for (i = 0; i < 100000; i++)
+		CHECK(otto_malloc(1) != NULL);
+}
+
+/* what another library's fork handler does in the child, see below */
+static void (*volatile atfork_child_does)(void);
+
+#if defined(__linux__)
+/* OTTO FIX (#57): the options page holds the canaries' key. */
+static void
+t_secrets_nodump(void)
+{
+	uintptr_t a[6];
+
+	otto_free(otto_malloc(1));
+	otto_test_sealed_areas(a);
+	CHECK(not_dumped((void *)a[0], a[1]));
+}
+
+/*
+ * OTTO FIX (#77): Solaris' fork children do not inherit what madvise() keeps
+ * out of core dumps: the canaries' key and all memory from malloc_conceal()
+ * were in their core files.  Linux' children do inherit it, so a fork handler
+ * that runs before the library's takes the marks away.
+ */
+static struct {
+	const char *what;
+	uintptr_t p;
+	size_t len;
+} unmarked[8];
+static int nunmarked, unmark_errors;
+
+static void
+unmark_later(const char *what, uintptr_t p, size_t len)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+
+	CHECK(nunmarked < 8 && p != 0 && len != 0);
+	unmarked[nunmarked].what = what;
+	unmarked[nunmarked].p = p & ~(uintptr_t)(pg - 1);
+	unmarked[nunmarked++].len = ((p & (pg - 1)) + len + pg - 1) & ~(pg - 1);
+}
+
+static void
+unmark_in_child(void)
+{
+	int i;
+
+	for (i = 0; i < nunmarked; i++)
+		if (madvise((void *)unmarked[i].p, unmarked[i].len,
+		    MADV_DODUMP) != 0)
+			unmark_errors++;
+}
+
+static void
+t_fork_nodump(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sizes[4];
+	uintptr_t a[6];
+	void *p, *chunk = NULL;
+	int i, status;
+	pid_t pid;
+
+	sizes[0] = 40;
+	sizes[1] = pg / 2;
+	sizes[2] = 25 * pg;
+	sizes[3] = 800 * pg;
+	for (i = 0; i < 4; i++) {
+		p = otto_malloc_conceal(sizes[i]);
+		CHECK(p != NULL);
+		if (i == 0)
+			chunk = p;
+		unmark_later("memory from malloc_conceal()", (uintptr_t)p,
+		    sizes[i]);
+	}
+	otto_test_sealed_areas(a);
+	unmark_later("the options page", a[0], a[1]);
+	otto_test_conceal_records(chunk, a);
+	unmark_later("the table of malloc_conceal()'s blocks", a[0], a[1]);
+	unmark_later("a record of malloc_conceal()'s chunks", a[2], a[3]);
+	atfork_child_does = unmark_in_child;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(unmark_errors == 0);
+		for (i = status = 0; i < nunmarked; i++)
+			if (!not_dumped((void *)unmarked[i].p,
+			    unmarked[i].len)) {
+				fprintf(stderr, "%s (%zu bytes) would be in a "
+				    "core file\n", unmarked[i].what,
+				    unmarked[i].len);
+				status = 1;
+			}
+		_exit(status);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+/* ------------------------------------------------ fork() inside fork() */
+
+/*
+ * Another library's fork handlers.  This constructor runs before
+ * ottomalloc's own, so its handlers run between ottomalloc's: "prepare" after
+ * it has taken every lock, "parent" and "child" before it releases them.
+ * With LATE in the environment there are none, and ottomalloc's are the first
+ * of the program.  With COUNT_DRAWS, it lets the random bytes be counted that
+ * the library takes from the C library's generator; with NOT_READY, the threads
+ * library is not ready yet, too.
+ */
+#define LATE		"OTTO_TEST_LATE_HANDLERS=1"
+#define COUNT_DRAWS	"OTTO_TEST_COUNT_DRAWS=1"
+#define NOT_READY	"OTTO_TEST_COUNT_DRAWS=not ready"
+
+static int
+late_handlers(void)
+{
+	return getenv("OTTO_TEST_LATE_HANDLERS") != NULL;
+}
+
+static void (*volatile atfork_prepare_does)(void);
+static void (*volatile atfork_parent_does)(void);
+
+static int libc_draws;
+
+static void
+counts_libc_draws(void *buf, size_t n)
+{
+	libc_draws++;
+	arc4random_buf(buf, n);
+}
+
+static void
+atfork_prepare(void)
+{
+	if (atfork_prepare_does != NULL)
+		atfork_prepare_does();
+}
+
+static void
+atfork_parent(void)
+{
+	if (atfork_parent_does != NULL)
+		atfork_parent_does();
+}
+
+static void
+atfork_child(void)
+{
+	if (atfork_child_does != NULL)
+		atfork_child_does();
+}
+
+__attribute__((constructor(101)))
+static void
+register_atfork_early(void)
+{
+	const char *count = getenv("OTTO_TEST_COUNT_DRAWS");
+
+	if (count != NULL) {
+		otto_test_set_random(counts_libc_draws);
+		otto_test_threads_late(strcmp(count, "not ready") == 0);
+	}
+	if (!late_handlers())
+		(void)pthread_atfork(atfork_prepare, atfork_parent,
+		    atfork_child);
+}
+
+/*
+ * An ordinary constructor of the program: its handler must run before
+ * ottomalloc's takes the locks (t_fork_ctor_order).
+ */
+static void (*volatile atfork_program_does)(void);
+
+static void
+atfork_program(void)
+{
+	if (atfork_program_does != NULL)
+		atfork_program_does();
+}
+
+__attribute__((constructor))
+static void
+register_atfork_program(void)
+{
+	if (!late_handlers())
+		(void)pthread_atfork(atfork_program, NULL, NULL);
+}
+
+/*
+ * OTTO FIX (#69): a signal handler that forks, as one that replaces a dead
+ * worker does, may interrupt fork() itself, between the library's handlers or
+ * inside them: the inner fork() waited for a lock that the outer one held.
+ */
+static volatile sig_atomic_t handler_forks;	/* how many, so far */
+static volatile sig_atomic_t child_returns;	/* the handler's child does */
+static volatile sig_atomic_t in_handlers_child;
+
+static void
+fork_in_signal_handler(int sig)
+{
+	int saved = errno, status;
+	pid_t pid;
+
+	(void)sig;
+	pid = fork();
+	if (pid == 0) {
+		otto_free(otto_malloc(100));
+		if (!child_returns)
+			_exit(0);
+		in_handlers_child = 1;	/* it goes on inside the outer fork() */
+	} else if (pid > 0 &&
+	    (child_returns || (waitpid(pid, &status, 0) == pid && status == 0)))
+		handler_forks++;
+	errno = saved;
+}
+
+static void
+raise_usr1(void)
+{
+	atfork_prepare_does = atfork_parent_does = atfork_child_does = NULL;
+	raise(SIGUSR1);
+}
+
+/* This thread can use the library ... */
+static void
+thread_works(void)
+{
+	int i;
+
+	for (i = 0; i < otto_test_pool_count(); i++) {
+		otto_malloc_lock(i);
+		otto_malloc_unlock(i);
+	}
+	otto_free(otto_malloc(100));
+}
+
+/* ... and so can another one. */
+static void
+library_works(void)
+{
+	pthread_t t;
+
+	thread_works();
+	CHECK(pthread_create(&t, NULL, child_worker, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
+/* fork(), and use the library on both sides.  Returns the child's status. */
+static int
+fork_and_use(int (*child)(void))
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	otto_test_at_moment(0, NULL);	/* only inside fork() */
+	library_works();
+	if (pid == 0)
+		_exit(child != NULL ? child() : 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status));
+	return WEXITSTATUS(status);
+}
+
+/* the signal's handler, and SIGUSR2 blocked, to see that the mask is kept */
+static void
+fork_test_signals(void)
+{
+	struct sigaction sa;
+	sigset_t mask;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fork_in_signal_handler;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGUSR2) == 0);
+	CHECK(sigprocmask(SIG_SETMASK, &mask, NULL) == 0);
+}
+
+/* The signals blocked now are SIGUSR2, and SIGPIPE if pipe is set. */
+static int
+mask_wrong(int pipe)
+{
+	sigset_t now;
+	int sig, wrong = 0;
+
+	if (sigprocmask(SIG_SETMASK, NULL, &now) != 0)
+		return 1;
+	for (sig = 1; sig < 32; sig++)
+		if (sigismember(&now, sig) !=
+		    (sig == SIGUSR2 || (pipe && sig == SIGPIPE)))
+			wrong++;
+	return wrong;
+}
+
+static void
+forks_in_handlers(void)
+{
+	int i, did;
+
+	otto_free(otto_malloc(10));
+	fork_test_signals();
+	for (i = 0; i < 9; i++) {
+		did = handler_forks;
+		atfork_prepare_does = i % 3 == 0 ? raise_usr1 : NULL;
+		atfork_parent_does = i % 3 == 1 ? raise_usr1 : NULL;
+		atfork_child_does = i % 3 == 2 ? raise_usr1 : NULL;
+		CHECK(fork_and_use(NULL) == 0);
+		CHECK(i % 3 == 2 || handler_forks == did + 1);
+		CHECK(mask_wrong(0) == 0);
+	}
+}
+
+/*
+ * A fork handler that forks itself: the same.  Before the outer fork(), the
+ * locks must stay held, or its child could get a pool that another thread was
+ * just changing.  (After it that does no harm: with musl, whose fork()s share
+ * one list of handlers, the inner one can release them.  There it does so before
+ * the outer fork() too, if the handler that forks is older than the library's:
+ * see otto_register_atfork().)
+ */
+static int	handlers_unpaired(void);
+
+enum {
+	REFUSED_STATUS = 78,		/* Solaris: fork() there gives EDEADLK */
+	NO_SIGNAL_STATUS		/* t_fork_signal_late */
+};
+static volatile sig_atomic_t inner_forks;
+static int got_pool, pool_kept;
+static pthread_t pool_thread;
+
+static void *
+gets_pool(void *arg)
+{
+	(void)arg;
+	otto_malloc_lock(3);
+	__atomic_store_n(&got_pool, 1, __ATOMIC_RELEASE);
+	otto_malloc_unlock(3);
+	return NULL;
+}
+
+static void
+forks_once(void)
+{
+	struct timespec ms100 = { 0, 100000000 };
+	int status;
+	pid_t pid;
+
+	atfork_prepare_does = atfork_parent_does = atfork_child_does = NULL;
+	pid = fork();
+	if (pid < 0 && errno == EDEADLK)
+		_exit(REFUSED_STATUS);
+	if (pid == 0) {
+		library_works();
+		_exit(0);
+	}
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		return;
+	if (pthread_create(&pool_thread, NULL, gets_pool, NULL) != 0)
+		return;
+	nanosleep(&ms100, NULL);	/* time enough to get it */
+	pool_kept = !__atomic_load_n(&got_pool, __ATOMIC_ACQUIRE);
+	inner_forks++;
+}
+
+static int
+no_inner_fork(void)
+{
+	return inner_forks != 1 || pthread_join(pool_thread, NULL) != 0;
+}
+
+static void
+forks_in_fork_handlers(void)
+{
+	int i;
+
+	otto_free(otto_malloc(10));
+	for (i = 0; i < 3; i++) {
+		inner_forks = got_pool = 0;
+		atfork_prepare_does = i == 0 ? forks_once : NULL;
+		atfork_parent_does = i == 1 ? forks_once : NULL;
+		atfork_child_does = i == 2 ? forks_once : NULL;
+		CHECK(fork_and_use(i == 2 ? no_inner_fork : NULL) == 0);
+		if (i != 2) {
+			CHECK(inner_forks == 1);
+			CHECK(i == 1 || pool_kept || handlers_unpaired());
+			CHECK(pthread_join(pool_thread, NULL) == 0);
+		}
+	}
+}
+
+/*
+ * The signal arrives at every single moment of the library's handlers: before
+ * and after each lock is taken or released.
+ */
+static int
+signal_missed(void)
+{
+	return handler_forks == 0;
+}
+
+static void
+forks_at_every_moment(void)
+{
+	int n, missed;
+
+	otto_free(otto_malloc(10));
+	fork_test_signals();
+	for (n = 1, missed = 0; !missed; n++) {
+		handler_forks = 0;
+		otto_test_at_moment(n, raise_usr1);
+		missed = fork_and_use(signal_missed) != 0 &&
+		    handler_forks == 0;
+		CHECK(mask_wrong(0) == 0);
+	}
+	/* every pool's lock, taken and released: or this tested nothing */
+	CHECK(n > 4 * otto_test_pool_count());
+}
+
+/*
+ * ... while other threads use the pools.  They pause now and then: next to a
+ * thread that never does, one fork() on Solaris takes 30 ms and more with the
+ * system's malloc too, and this test makes hundreds.
+ */
+static void *
+uses_pools(void *arg)
+{
+	struct timespec us50 = { 0, 50000 };
+	int i;
+
+	(void)arg;
+	while (!stop_spinning) {
+		for (i = 0; i < 1000 && !stop_spinning; i++)
+			otto_free(otto_malloc(100));
+		nanosleep(&us50, NULL);
+	}
+	return NULL;
+}
+
+/*
+ * The signal comes only while the library's handlers run.  At all other times
+ * in fork(), between two handlers too, glibc holds locks of its own once there
+ * is a second thread, and the inner fork() hangs (2.41), without ottomalloc too.
+ */
+static void
+forks_while_others_run(void)
+{
+	pthread_t t[2];
+	int i;
+
+	for (i = 0; i < 2; i++)
+		CHECK(pthread_create(&t[i], NULL, uses_pools, NULL) == 0);
+	forks_at_every_moment();
+	stop_spinning = 1;
+	for (i = 0; i < 2; i++)
+		CHECK(pthread_join(t[i], NULL) == 0);
+}
+
+/*
+ * And the handler's child does not end there, but returns: it goes on inside
+ * the outer fork(), which then has two more processes to come back in.
+ */
+static void
+children_return(void)
+{
+	int n, status, wrong;
+	pid_t pid;
+
+	otto_free(otto_malloc(10));
+	fork_test_signals();
+	child_returns = 1;
+	for (n = 1;; n++) {
+		handler_forks = 0;
+		in_handlers_child = 0;
+		otto_test_at_moment(n, raise_usr1);
+		pid = fork();
+		CHECK(pid >= 0);
+		otto_test_at_moment(0, NULL);
+		library_works();
+		CHECK(fork_and_use(NULL) == 0);
+		CHECK(mask_wrong(0) == 0);
+		/* one's own children: the outer fork()'s and the handler's */
+		for (wrong = 0; waitpid(-1, &status, 0) > 0; )
+			wrong |= !WIFEXITED(status) || WEXITSTATUS(status) == 1;
+		CHECK(!wrong);
+		if (pid == 0 || in_handlers_child)
+			_exit(0);
+		if (n > 4 * otto_test_pool_count() && handler_forks == 0)
+			break;
+	}
+}
+
+/*
+ * The signal arrives while the kernel makes the child.  The C library holds it
+ * back until that is done, and its handler then runs before the first parent
+ * handler.  Here the library's handlers are the program's first (LATE), and
+ * others come after.  musl keeps one position in its list of handlers for all
+ * fork() calls: the inner one moved it, the outer one then skipped the
+ * library's parent handler, and every lock stayed held.  No other thread may
+ * ever have run: glibc's fork() then takes locks of its own, and the inner one
+ * waits for them.
+ */
+static int timer_us;
+
+static void
+set_timer(int us)
+{
+	struct itimerval it;
+
+	memset(&it, 0, sizeof(it));
+	it.it_value.tv_usec = us;
+	(void)setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void
+starts_timer(void)
+{
+	if (timer_us > 0)
+		set_timer(timer_us);
+}
+
+static void
+forks_in_time(int sig)
+{
+	timer_us = -1;			/* not in the inner fork() */
+	fork_in_signal_handler(sig);
+}
+
+static void
+forks_with_late_signals(void)
+{
+	struct sigaction sa;
+	int i, status;
+	pid_t pid;
+
+	otto_free(otto_malloc(10));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = forks_in_time;
+	CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+	CHECK(pthread_atfork(starts_timer, NULL, NULL) == 0);
+	for (i = 0; i < 600; i++) {
+		timer_us = i % 200 + 1;
+		pid = fork();
+		if (pid != 0)
+			set_timer(0);	/* only inside fork() */
+		CHECK(pid >= 0);
+		thread_works();
+		if (pid == 0)
+			_exit(0);
+		CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+	}
+	if (handler_forks == 0)
+		_exit(NO_SIGNAL_STATUS);
+}
+
+/*
+ * What fork() itself does then, without the library: asks
+ * fork_handler_control, which is next to this program or in tests/.  how:
+ * "signal" (a signal handler forks), "threads" (the same with a second
+ * thread), "handler" (a fork handler forks), "pairs" (the same: does the inner
+ * fork() run a "parent" handler without its "prepare"?), "held" (are signals
+ * held back while the handlers run?), "alone" (does a fork() in a signal
+ * handler run the handlers?), "exit" (does exit() end while another thread is
+ * inside fork()?).
+ */
+enum { FORK_WORKS, FORK_HANGS, FORK_REFUSED, FORK_UNPAIRED, SIGNALS_HELD,
+	RUNS_NO_HANDLERS };
+#define HOLDS_SIGNALS	"the C library itself holds signals back while fork() " \
+			"runs its handlers here"
+#define NO_HANDLERS	"a fork() in a signal handler runs no fork handlers " \
+			"here, so the library cannot stop it"
+
+static int
+fork_itself(const char *how)
+{
+	static const char name[] = "fork_handler_control";
+	const char *slash = strrchr(self_path, '/');
+	char path[1024];
+	int status;
+	pid_t pid;
+
+	snprintf(path, sizeof(path), "%.*s%s",
+	    slash == NULL ? 0 : (int)(slash - self_path) + 1, self_path, name);
+	if (access(path, X_OK) != 0)
+		snprintf(path, sizeof(path), "tests/%s", name);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		execl(path, path, how, (char *)NULL);
+		_exit(127);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
+		fprintf(stderr, "cannot run %s\n", path);
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
+		return FORK_HANGS;
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 3)
+		return FORK_REFUSED;
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 5)
+		return SIGNALS_HELD;
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 6)
+		return RUNS_NO_HANDLERS;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 4 ? FORK_UNPAIRED :
+	    FORK_WORKS;
+}
+
+static int
+handlers_unpaired(void)
+{
+	return fork_itself("pairs") == FORK_UNPAIRED;
+}
+
+/* Run the test in a child, which may take 20 s (the timer is the test's). */
+static void
+may_hang(void (*test)(void), const char *how)
+{
+	struct timespec ms10 = { 0, 10000000 };
+	int i, status;
+	pid_t pid, ended = 0;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		test();
+		_exit(0);
+	}
+	for (i = 0; i < 2000 && ended == 0; i++) {
+		ended = waitpid(pid, &status, WNOHANG);
+		if (ended == 0)
+			nanosleep(&ms10, NULL);
+	}
+	if (ended == 0) {
+		(void)kill(pid, SIGKILL);
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (fork_itself(how) == FORK_HANGS)
+			skip(strcmp(how, "exit") == 0 ?
+			    "exit() while another thread is inside fork() "
+			    "hangs here without ottomalloc too" :
+			    "fork() while a handler of another fork() runs "
+			    "hangs here without ottomalloc too");
+		fprintf(stderr, "it hangs, and without ottomalloc it does "
+		    "not\n");
+	} else
+		CHECK(ended == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == SKIP_STATUS)
+		_exit(SKIP_STATUS);	/* it has said why */
+	if (WIFEXITED(status) && WEXITSTATUS(status) == REFUSED_STATUS &&
+	    fork_itself("handler") == FORK_REFUSED)
+		skip("this system refuses fork() in a fork handler, without "
+		    "ottomalloc too");
+	if (WIFEXITED(status) && WEXITSTATUS(status) == NO_SIGNAL_STATUS)
+		skip("no signal arrived during 600 calls of fork()");
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		fprintf(stderr, "it ended with status 0x%x\n",
+		    (unsigned)status);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+t_fork_handler_forks(void)
+{
+	may_hang(forks_in_handlers, "signal");
+}
+
+static void
+t_fork_in_fork_handler(void)
+{
+	may_hang(forks_in_fork_handlers, "handler");
+}
+
+static void
+t_fork_signal_anywhere(void)
+{
+	may_hang(forks_at_every_moment, "signal");
+}
+
+static void
+t_fork_signal_threads(void)
+{
+	may_hang(forks_while_others_run, "threads");
+}
+
+static void
+t_fork_signal_returns(void)
+{
+	may_hang(children_return, "signal");
+}
+
+static void
+t_fork_signal_late(void)
+{
+	may_hang(forks_with_late_signals, "signal");
+}
+
+/*
+ * The library's handlers must not keep signals blocked from one to the next:
+ * a garbage collector stops the other threads with a signal and waits for
+ * their answer.  With a thread stopped that holds a lock of the C library, the
+ * one in fork() waits for that lock and never answers.  And what another
+ * library's handler changes in the mask must stay changed.  From obsdmalloc,
+ * whose first fix did it wrong.
+ */
+static volatile sig_atomic_t masks_seen, masks_wrong;
+
+static void
+looks_at_mask(void)
+{
+	masks_seen++;
+	masks_wrong += mask_wrong(0);
+}
+
+static void
+changes_mask(void)
+{
+	sigset_t more;
+
+	looks_at_mask();
+	(void)sigemptyset(&more);
+	(void)sigaddset(&more, SIGPIPE);
+	(void)sigprocmask(SIG_BLOCK, &more, NULL);
+}
+
+static void
+t_fork_handlers_signals(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(10));
+	fork_test_signals();
+	atfork_prepare_does = atfork_parent_does = looks_at_mask;
+	atfork_child_does = changes_mask;
+	pid = fork();
+	CHECK(pid >= 0);
+	CHECK(masks_seen == 2);
+	if (masks_wrong)
+		fprintf(stderr, "in the %s: %d signals are blocked or open "
+		    "that were not\n", pid == 0 ? "child" : "parent",
+		    (int)masks_wrong);
+	CHECK(masks_wrong == 0);
+	if (pid == 0) {
+		CHECK(mask_wrong(1) == 0);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
+ * fork() has to wait for a pool that another thread is using.  A signal that
+ * arrives then is handled at once, not when the wait is over (the garbage
+ * collector again: the other thread may be stopped already), and its handler
+ * may fork.
+ */
+static int kept_pool = 3;		/* its number */
+static int pool_taken, pool_wanted;	/* set by the threads below */
+static pthread_t waits_in_fork;
+static volatile sig_atomic_t handled_early;
+
+static void
+notes_signal(int sig)
+{
+	(void)sig;
+	handled_early = __atomic_load_n(&pool_taken, __ATOMIC_ACQUIRE);
+}
+
+static void *
+keeps_pool(void *arg)
+{
+	struct timespec ms200 = { 0, 200000000 };
+	int sig = *(int *)arg;
+
+	otto_malloc_lock(kept_pool);
+	__atomic_store_n(&pool_taken, 1, __ATOMIC_RELEASE);
+	CHECK(flag_set(&pool_wanted, 10));
+	nanosleep(&ms200, NULL);	/* time enough to begin waiting */
+	if (sig != 0) {
+		CHECK(pthread_kill(waits_in_fork, sig) == 0);
+		nanosleep(&ms200, NULL);
+	}
+	__atomic_store_n(&pool_taken, 0, __ATOMIC_RELEASE);
+	otto_malloc_unlock(kept_pool);
+	return NULL;
+}
+
+static void (*hup_handler)(int) = notes_signal;	/* for SIGHUP */
+
+static void
+wants_pool(void)		/* the program's last handler: runs first */
+{
+	__atomic_store_n(&pool_wanted, 1, __ATOMIC_RELEASE);
+}
+
+static void
+fork_waits(int sig)
+{
+	struct sigaction sa;
+	pthread_t t;
+
+	otto_free(otto_malloc(10));
+	CHECK(pthread_atfork(wants_pool, NULL, NULL) == 0);
+	fork_test_signals();
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = hup_handler;
+	CHECK(sigaction(SIGHUP, &sa, NULL) == 0);
+	waits_in_fork = pthread_self();
+	CHECK(pthread_create(&t, NULL, keeps_pool, &sig) == 0);
+	CHECK(flag_set(&pool_taken, 10));
+	CHECK(fork_and_use(NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
+static void
+t_fork_waits_for_pool(void)
+{
+	alarm(20);			/* a hang fails the test */
+	fork_waits(SIGHUP);
+	CHECK(mask_wrong(0) == 0);
+	if (!handled_early && fork_itself("held") == SIGNALS_HELD)
+		skip(HOLDS_SIGNALS);
+	CHECK(handled_early);
+}
+
+static void
+forks_while_waiting(void)
+{
+	fork_waits(SIGUSR1);
+	CHECK(handler_forks == 1);
+}
+
+static void
+t_fork_while_waiting(void)
+{
+	may_hang(forks_while_waiting, "threads");
+}
+
+/*
+ * A thread with a cancellation request pending must not end in that wait: it
+ * would leave the locks that it has taken held for good.
+ */
+static void *
+forks_when_cancelled(void *arg)
+{
+	pid_t pid;
+
+	(void)arg;
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	pthread_testcancel();
+	return NULL;
+}
+
+static void
+t_fork_wait_cancelled(void)
+{
+	pthread_t t, f;
+	void *ended;
+	int sig = 0;
+
+	alarm(20);			/* a hang fails the test */
+	otto_free(otto_malloc(10));
+	CHECK(pthread_atfork(wants_pool, NULL, NULL) == 0);
+	CHECK(pthread_create(&t, NULL, keeps_pool, &sig) == 0);
+	CHECK(flag_set(&pool_taken, 10));
+	CHECK(pthread_create(&f, NULL, forks_when_cancelled, NULL) == 0);
+	CHECK(pthread_join(f, &ended) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	library_works();
+	CHECK(ended == PTHREAD_CANCELED);	/* the request is still there */
+}
+
+/*
+ * A signal handler that forks or allocates while this thread sets the pools
+ * up waited for this thread, for good.  It is stopped, as one that interrupts
+ * malloc is.
+ */
+static void (*volatile setup_does)(void);
+
+/* the first call comes before setup has taken its lock (OTTO FIX #43) */
+static void
+random_during_setup(void *buf, size_t n)
+{
+	static int calls;
+
+	if (++calls == 2)
+		setup_does();
+	arc4random_buf(buf, n);
+}
+
+static void
+just_forks(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	if (pid > 0)
+		(void)waitpid(pid, &status, 0);
+}
+
+static void
+just_allocates(void)
+{
+	otto_free(otto_malloc(1));
+}
+
+static void
+t_fork_in_own_setup(void)
+{
+	alarm(5);
+	setup_does = just_forks;
+	otto_test_set_random(random_during_setup);
+	otto_free(otto_malloc(1));
+}
+
+/* ... and right after setup has taken its lock: it has no pool's yet */
+static void
+t_fork_as_setup_begins(void)
+{
+	struct sigaction sa;
+
+	alarm(5);
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = fork_in_signal_handler;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	otto_test_at_moment(2, raise_usr1);
+	otto_free(otto_malloc(1));
+	if (fork_itself("alone") == RUNS_NO_HANDLERS)
+		skip(NO_HANDLERS);
+}
+
+static void
+t_setup_reentry(void)
+{
+	alarm(5);
+	setup_does = just_allocates;
+	otto_test_set_random(random_during_setup);
+	otto_free(otto_malloc(1));
+}
+
+/*
+ * The same in a signal handler that interrupted malloc: the pool may be half
+ * changed, so there must be no child that uses it.
+ */
+static void
+t_fork_in_malloc(void)
+{
+	alarm(5);
+	otto_free(otto_malloc(1));
+	otto_malloc_lock(3);		/* as inside malloc */
+	just_forks();
+}
+
+/*
+ * Another library's fork handler that runs between the library's, when it
+ * holds every lock, cannot allocate.  It is stopped; the first allocation of
+ * the program waited for this thread itself, for good.
+ */
+static void
+t_fork_handler_allocates(void)
+{
+	alarm(5);
+	otto_free(otto_malloc(1));
+	atfork_prepare_does = just_allocates;
+	just_forks();
+}
+
+static void
+t_fork_handler_first(void)
+{
+	alarm(5);
+	atfork_prepare_does = just_allocates;
+	just_forks();
+}
+
+/*
+ * A child must not go on with its parent's unused random bytes, or it makes its
+ * parent's next choices (OTTO FIX #19).  The prepare handler throws them away.
+ * So not even a child whose own handler never runs has them.  With musl that
+ * can happen: a signal handler that forks, in the few instructions between the
+ * last prepare handler and the making of the child.
+ */
+static size_t unused_at_fork;
+
+static void
+counts_unused(void)
+{
+	unused_at_fork = otto_test_unused_random();
+}
+
+static void
+leaves_random_unused(void)
+{
+	int i;
+
+	for (i = 0; i < 1000 && otto_test_unused_random() == 0; i++)
+		otto_free(otto_malloc(16));
+	CHECK(otto_test_unused_random() > 0);
+	unused_at_fork = 1;
+}
+
+static int
+child_drops_too(void)		/* its own come from the kernel */
+{
+	leaves_random_unused();
+	CHECK(fork_and_use(NULL) == 0);
+	return unused_at_fork != 0;
+}
+
+static void
+t_fork_random_dropped(void)
+{
+	leaves_random_unused();
+	atfork_prepare_does = counts_unused;
+	CHECK(fork_and_use(child_drops_too) == 0);
+	CHECK(unused_at_fork == 0);
+}
+
+/*
+ * The child's own handler throws them away too.  With musl, a fork handler
+ * older than the library's can allocate, once it has forked itself.
+ */
+static int locks_kept;
+
+static void
+forks_and_allocates(void)
+{
+	atfork_prepare_does = NULL;
+	just_forks();
+	locks_kept = otto_test_holds_lock();
+	if (!locks_kept)
+		leaves_random_unused();
+}
+
+static int
+some_unused(void)
+{
+	return unused_at_fork != 0;
+}
+
+static void
+forks_in_older_handler(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));
+	CHECK(pthread_atfork(NULL, NULL, counts_unused) == 0);
+	atfork_prepare_does = forks_and_allocates;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(some_unused() ? 1 : 0);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (locks_kept)
+		skip("a fork handler cannot allocate here: the locks stay "
+		    "held");
+	CHECK(status == 0);
+}
+
+static void
+t_fork_random_dropped_child(void)
+{
+	may_hang(forks_in_older_handler, "handler");
+}
+
+/*
+ * The signals that a fault raises stay open even while the others are blocked:
+ * the kernel ends a program that has them blocked and needs them.  Checkpoints
+ * and garbage collectors find out with SIGSEGV which pages change.
+ */
+static volatile sig_atomic_t moments_seen, moments_masked, faults_blocked;
+
+static void
+looks_at_faults(void)
+{
+	static const int faults[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+#ifdef SIGTRAP
+	    SIGTRAP,
+#endif
+#ifdef SIGSYS
+	    SIGSYS,
+#endif
+	};
+	sigset_t now;
+	size_t i;
+
+	moments_seen++;
+	if (sigprocmask(SIG_SETMASK, NULL, &now) != 0)
+		_exit(1);
+	moments_masked += sigismember(&now, SIGHUP) == 1;
+	for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++)
+		faults_blocked += sigismember(&now, faults[i]) == 1;
+}
+
+static void
+t_fork_faults_open(void)
+{
+	int n;
+
+	otto_free(otto_malloc(10));
+	for (n = 1; n == 1 || moments_seen; n++) {
+		moments_seen = 0;
+		otto_test_at_moment(n, looks_at_faults);
+		just_forks();
+	}
+	CHECK(moments_masked > 0);
+	CHECK(faults_blocked == 0);
+}
+
+/*
+ * What a child says before it ends, and how it ends.  The child runs f(),
+ * after which it must not come back.
+ */
+static int
+last_words(void (*f)(void), char *out, size_t outsz)
+{
+	size_t len = 0;
+	ssize_t r;
+	int fds[2], status;
+	pid_t pid;
+
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		f();
+		fprintf(stderr, "the program goes on\n");
+		_exit(0);
+	}
+	close(fds[1]);
+	while (len < outsz - 1 && (r = read(fds[0], out + len, outsz - 1 -
+	    len)) > 0)
+		len += (size_t)r;
+	out[len] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return status;
+}
+
+/*
+ * A signal handler that interrupts the wait for a pool may allocate from that
+ * pool, once it is free.  When a second signal's handler interrupts that allocation and
+ * forks, the pool is half changed, as in fork_in_malloc: the inner fork() took
+ * it for one of the outer fork()'s, and its child used it.
+ */
+static void
+mallocs_and_forks(int sig)
+{
+	(void)sig;
+	otto_malloc_lock(kept_pool);	/* as inside malloc */
+	just_forks();
+	otto_malloc_unlock(kept_pool);
+}
+
+static void
+waits_and_mallocs(void)
+{
+	alarm(20);
+	hup_handler = mallocs_and_forks;
+	fork_waits(SIGHUP);
+}
+
+static void
+t_fork_in_waits_malloc(void)
+{
+	char out[512];
+	int status = last_words(waits_and_mallocs, out, sizeof(out));
+
+	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM &&
+	    fork_itself("threads") == FORK_HANGS)
+		skip("fork() while a handler of another fork() runs hangs here "
+		    "without ottomalloc too");
+	if (status == 0 && fork_itself("held") == SIGNALS_HELD)
+		skip(HOLDS_SIGNALS);
+	fprintf(stderr, "it ended with status 0x%x and said: %s\n",
+	    (unsigned)status, out);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	CHECK(strstr(out, "recursive call") != NULL);
+}
+
+/*
+ * A fork() that waits for one pool takes all others meanwhile.  Threads that do
+ * nothing but allocate then wait too, and do not keep the CPU from the thread
+ * that has the last lock (with 24 of them on 4 busy CPUs, a fork() took 66 ms
+ * when it took one pool after the other, and 20 ms like this).
+ */
+static void
+wants_last_pool(void)
+{
+	int last = otto_test_pool_count() - 1;
+
+	otto_test_on_sleep(NULL);
+	otto_malloc_lock(last);		/* "recursive call": fork() has it */
+	otto_malloc_unlock(last);
+}
+
+static void
+t_fork_takes_free_pools(void)
+{
+	alarm(20);
+	kept_pool = 0;
+	otto_test_on_sleep(wants_last_pool);
+	fork_waits(0);
+}
+
+/*
+ * Threads that allocate while another one is in fork() make no system call for
+ * that which an allocation did not make before: a thread may have confined
+ * itself to those.
+ */
+static long confined_allocs;
+
+#if defined(__linux__)
+/*
+ * From here on this thread may not make the system calls that only fork() and
+ * the wait for a lock need.  SIGSYS tells which one it was.  Returns 0 if the
+ * system has no such filters.  (The numbers are the kernel's interface; musl
+ * comes without the headers.)
+ */
+static void
+refused_call(int sig, siginfo_t *si, void *context)
+{
+	(void)sig;
+	(void)context;
+	dprintf(STDERR_FILENO, "confined, and made system call %d\n",
+	    si->si_syscall);
+	_exit(5);
+}
+
+static int
+confine(void)
+{
+	struct insn {
+		uint16_t code;
+		uint8_t yes, no;
+		uint32_t k;
+	} prog[] = {
+#define REFUSE(nr)							\
+	{ 0x15, 0, 1, (nr) },		/* equal: go on, else skip one */ \
+	{ 0x06, 0, 0, 0x00030000 }	/* return SECCOMP_RET_TRAP */
+		{ 0x20, 0, 0, 0 },	/* load the number of the call */
+		REFUSE(SYS_rt_sigprocmask),
+		REFUSE(SYS_sched_yield),
+#ifdef SYS_nanosleep
+		REFUSE(SYS_nanosleep),
+#endif
+#ifdef SYS_clock_nanosleep
+		REFUSE(SYS_clock_nanosleep),
+#endif
+#undef REFUSE
+		{ 0x06, 0, 0, 0x7fff0000 }	/* SECCOMP_RET_ALLOW */
+	};
+	struct { unsigned short len; struct insn *prog; } filter = {
+	    sizeof(prog) / sizeof(prog[0]), prog };
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = refused_call;
+	sa.sa_flags = SA_SIGINFO;
+	CHECK(sigaction(SIGSYS, &sa, NULL) == 0);
+	return prctl(38 /* PR_SET_NO_NEW_PRIVS */, 1L, 0L, 0L, 0L) == 0 &&
+	    prctl(22 /* PR_SET_SECCOMP */, 2L /* SECCOMP_MODE_FILTER */,
+	    &filter) == 0;
+}
+#else
+static int
+confine(void)
+{
+	return 0;
+}
+#endif
+
+static void *
+allocates_confined(void *arg)
+{
+	otto_free(otto_malloc(100));
+	(void)confine();
+	for (;;) {
+		otto_free(otto_malloc(100));
+		__atomic_fetch_add(&confined_allocs, 1, __ATOMIC_RELEASE);
+	}
+	return arg;
+}
+
+static void
+t_fork_waits_confined(void)
+{
+	pthread_t t;
+	long n;
+	int i;
+
+	alarm(40);
+	CHECK(pthread_create(&t, NULL, allocates_confined, NULL) == 0);
+	while (__atomic_load_n(&confined_allocs, __ATOMIC_ACQUIRE) == 0)
+		usleep(1000);
+	fork_waits(0);
+	for (i = 0; i < 50; i++)
+		CHECK(fork_and_use(NULL) == 0);
+	n = __atomic_load_n(&confined_allocs, __ATOMIC_ACQUIRE);
+	while (__atomic_load_n(&confined_allocs, __ATOMIC_ACQUIRE) <= n)
+		usleep(1000);
+}
+
+#if defined(__linux__)
+/* A program that has confined itself like that must still be able to end. */
+static int
+exits_confined(int allocates)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (allocates)
+			otto_free(otto_malloc(100));
+		if (!confine())
+			_exit(7);
+		exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return status;
+}
+
+static void
+t_exit_confined(void)
+{
+	int status = exits_confined(1);
+
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 7)
+		skip("the system has no filters for system calls");
+	if (status != 0 && exits_confined(0) != 0)
+		skip("a program confined like that does not end here without "
+		    "ottomalloc either");
+	CHECK(status == 0);
+}
+#endif
+
+/*
+ * OTTO FIX (#73): fork handlers that an ordinary constructor of the program
+ * registers run before the library's, which take the locks: they may allocate.
+ */
+static int priorities_work;	/* set by the constructor below */
+
+__attribute__((constructor))
+static void
+checks_priorities(void)
+{
+	priorities_work = otto_test_early_constructor();
+}
+
+static void
+t_fork_ctor_order(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {			/* it may end with an error */
+		atfork_program_does = just_allocates;
+		just_forks();
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (status != 0 && !priorities_work)
+		skip("constructors do not run in the order of their priorities "
+		    "here");
+	CHECK(status == 0);
+}
+
+/*
+ * OTTO FIX (#75): a cancellation request that is pending must not end the
+ * thread between the library's fork handlers, at a cancellation point in
+ * another library's: every lock would stay held.  After fork() the request is
+ * still there, and cancellation is as it was.
+ */
+static volatile sig_atomic_t went_on, was_enabled, childs_status;
+
+static int
+cancel_enabled(void)		/* and off from here on */
+{
+	int old;
+
+	CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) == 0);
+	return old == PTHREAD_CANCEL_ENABLE;
+}
+
+static void *
+forks_with_request(void *arg)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	pid = fork();
+	went_on = 1;
+	was_enabled = cancel_enabled();
+	if (pid == 0)
+		_exit(was_enabled ? 42 : 43);
+	/* on NetBSD, a pending request interrupts the next wait even so */
+	while (waitpid(pid, &status, 0) != pid)
+		if (errno != EINTR)
+			_exit(5);
+	if (WIFEXITED(status))
+		childs_status = WEXITSTATUS(status);
+	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+	pthread_testcancel();
+	return arg;
+}
+
+/*
+ * Where enabling cancellation ends a thread that has a request pending
+ * (DragonFly), the library cannot disable it for fork(): enabling it again
+ * would end the thread inside fork().
+ */
+static void *
+enables_cancel(void *went_on)
+{
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+	pthread_cancel(pthread_self());
+	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+	*(volatile int *)went_on = 1;
+	return NULL;
+}
+
+static void
+skip_if_enabling_ends(void)
+{
+	pthread_t t;
+	int goes_on = 0;
+
+	CHECK(pthread_create(&t, NULL, enables_cancel, &goes_on) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	if (!goes_on)
+		skip("enabling cancellation ends a thread at once here if a "
+		    "request is pending");
+}
+
+static void
+fork_with_request(void)
+{
+	pthread_t t;
+	void *ended;
+
+	went_on = was_enabled = childs_status = 0;
+	CHECK(pthread_create(&t, NULL, forks_with_request, NULL) == 0);
+	CHECK(pthread_join(t, &ended) == 0);
+	if (!went_on || childs_status == 0)
+		skip_if_enabling_ends();
+	CHECK(went_on);
+	CHECK(was_enabled);
+	CHECK(childs_status == 42);
+	CHECK(ended == PTHREAD_CANCELED);
+	library_works();
+}
+
+static void
+t_fork_cancel_between(void)
+{
+	int i;
+
+	alarm(20);			/* a hang fails the test */
+	for (i = 0; i < 4; i++) {	/* the last: nowhere */
+		atfork_prepare_does = i == 0 ? pthread_testcancel : NULL;
+		atfork_parent_does = i == 1 ? pthread_testcancel : NULL;
+		atfork_child_does = i == 2 ? pthread_testcancel : NULL;
+		fork_with_request();
+	}
+}
+
+/*
+ * The state is right again also if a signal handler makes the program's first
+ * allocation while fork() waits for another thread's: the setup restored the
+ * state for the fork(), which then took "disabled" for the old one.
+ */
+static int slow_began, slow_ended, slept, came_after;
+
+static void
+is_slow(void)
+{
+	struct timespec ms500 = { 0, 500000000 };
+
+	atfork_prepare_does = NULL;
+	__atomic_store_n(&slow_began, 1, __ATOMIC_RELEASE);
+	nanosleep(&ms500, NULL);
+	__atomic_store_n(&slow_ended, 1, __ATOMIC_RELEASE);
+}
+
+static void
+notes_order(void)		/* before the library's handler */
+{
+	came_after = __atomic_load_n(&slow_ended, __ATOMIC_ACQUIRE);
+}
+
+static void *
+forks_slowly(void *arg)
+{
+	just_forks();
+	return arg;
+}
+
+static void
+allocates_in_sleep(void)
+{
+	otto_test_on_sleep(NULL);
+	just_allocates();
+	slept = 1;
+}
+
+static int
+cancel_disabled(void)
+{
+	return !cancel_enabled();
+}
+
+static void
+t_fork_cancel_state(void)
+{
+	pthread_t t;
+
+	alarm(20);
+	atfork_prepare_does = is_slow;
+	CHECK(pthread_create(&t, NULL, forks_slowly, NULL) == 0);
+	CHECK(flag_set(&slow_began, 10));
+	CHECK(pthread_atfork(notes_order, NULL, NULL) == 0);
+	otto_test_on_sleep(allocates_in_sleep);
+	CHECK(fork_and_use(cancel_disabled) == 0);
+	if (!slept && came_after)
+		skip("the C library runs the handlers of one fork() at a time, "
+		    "so the library never waits for another thread's");
+	if (!slept)
+		skip_if_enabling_ends();	/* it only yields there */
+	CHECK(slept);
+	CHECK(!cancel_disabled());
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
+/* The other way round: it forks while a first allocation waits for that. */
+static void
+forks_in_sleep(void)
+{
+	otto_test_on_sleep(NULL);
+	slept = 1;
+	just_forks();
+}
+
+static void
+t_fork_in_setup_wait(void)
+{
+	pthread_t t;
+
+	alarm(20);
+	atfork_prepare_does = is_slow;
+	CHECK(pthread_create(&t, NULL, forks_slowly, NULL) == 0);
+	CHECK(flag_set(&slow_began, 10));
+	otto_test_on_sleep(forks_in_sleep);
+	otto_free(otto_malloc(1));
+	CHECK(slept);
+	CHECK(pthread_join(t, NULL) == 0);
+	library_works();
+}
+
+/*
+ * And if a signal handler forks while a fork() waits, the inner one must not
+ * enable cancellation: the outer one goes on waiting, and that is a
+ * cancellation point.
+ */
+static void
+sleeps_later(void)
+{
+	if (!slept)			/* not in the inner fork() */
+		otto_test_on_sleep(forks_in_sleep);
+	wants_pool();
+}
+
+static void
+inner_fork_keeps_cancel(void)
+{
+	pthread_t t;
+	int sig = 0;
+
+	otto_free(otto_malloc(10));
+	kept_pool = 0;			/* no thread's own */
+	CHECK(pthread_create(&t, NULL, keeps_pool, &sig) == 0);
+	CHECK(flag_set(&pool_taken, 10));
+	CHECK(pthread_atfork(sleeps_later, NULL, NULL) == 0);
+	fork_with_request();
+	if (!slept)
+		skip_if_enabling_ends();
+	CHECK(slept);
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
+static void
+t_fork_cancel_inner(void)
+{
+	may_hang(inner_fork_keeps_cancel, "threads");
+}
+
+/*
+ * OTTO FIX (#80): a child that a signal handler makes, and that never returns
+ * from there, has cancellation as the program had it, wherever in fork() the
+ * signal came.  It stayed off if that was while the locks were released: the
+ * library let signals in again before it had set the state back.
+ */
+static volatile sig_atomic_t off_in_child, off_in_parent;
+
+/*
+ * FreeBSD's threads library itself turns cancellation off while a signal
+ * handler runs.  Then such a child has it off with any malloc.
+ */
+static volatile sig_atomic_t off_in_handler;
+
+static void
+looks_in_handler(int sig)
+{
+	int old;
+
+	(void)sig;
+	if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) == 0) {
+		off_in_handler = old == PTHREAD_CANCEL_DISABLE;
+		pthread_setcancelstate(old, NULL);
+	}
+}
+
+static void
+forks_and_looks(int sig)
+{
+	int status;
+	pid_t pid;
+
+	(void)sig;
+	pid = fork();
+	if (pid < 0 && errno == EDEADLK)
+		_exit(REFUSED_STATUS);
+	if (pid == 0) {
+		if (!cancel_enabled() && !off_in_handler)
+			_exit(1);
+		pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+		just_forks();		/* nor does its own fork() turn it off */
+		_exit(cancel_enabled() ? 0 : 2);
+	}
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		off_in_child++;
+	handler_forks++;
+}
+
+static int
+cancel_off_after(void)
+{
+	return cancel_disabled() || off_in_child || off_in_parent ? 3 :
+	    handler_forks == 0;
+}
+
+static void
+looks_at_every_moment(void)
+{
+	struct sigaction sa;
+	int n, missed;
+
+	otto_free(otto_malloc(10));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = looks_in_handler;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	CHECK(raise(SIGUSR1) == 0);
+	sa.sa_handler = forks_and_looks;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	for (n = 1, missed = 0; !missed; n++) {
+		handler_forks = 0;
+		otto_test_at_moment(n, raise_usr1);
+		missed = fork_and_use(cancel_off_after);
+		if (missed == 3 || off_in_child)
+			fprintf(stderr, "cancellation is off in a child: moment "
+			    "%d\n", n);
+		CHECK(missed != 3 && !off_in_child);
+		CHECK(!cancel_disabled());
+		pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+		missed = missed && handler_forks == 0;
+	}
+	CHECK(n > 4 * otto_test_pool_count());
+}
+
+static void
+t_fork_cancel_signals(void)
+{
+	may_hang(looks_at_every_moment, "signal");
+}
+
+/*
+ * The same while the outer fork() still waits for a pool.  And if that child
+ * does return, the outer fork() goes on in it.  Here it has to wait there once
+ * more, for a thread of the child's, and another signal handler forks: once
+ * more, this must not turn cancellation on.
+ */
+static pthread_t has_pool;
+
+static void *
+holds_pool(void *arg)
+{
+	otto_malloc_lock(0);		/* no thread's own */
+	__atomic_store_n(&pool_taken, 1, __ATOMIC_RELEASE);
+	(void)flag_set(&pool_wanted, 5);	/* until the fork() sleeps */
+	otto_malloc_unlock(0);
+	return arg;
+}
+
+static int
+pool_in_use(void)
+{
+	pool_taken = pool_wanted = 0;
+	return pthread_create(&has_pool, NULL, holds_pool, NULL) == 0 &&
+	    flag_set(&pool_taken, 10);
+}
+
+static int
+pool_is_free(void)
+{
+	__atomic_store_n(&pool_wanted, 1, __ATOMIC_RELEASE);
+	return pthread_join(has_pool, NULL) == 0;
+}
+
+static void
+forks_in_next_wait(void)
+{
+	otto_test_on_sleep(NULL);
+	if (!pool_is_free())
+		_exit(6);
+	just_forks();
+	if (!cancel_disabled())
+		_exit(7);
+	slept++;
+}
+
+static void
+forks_after_wait(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_test_on_sleep(NULL);
+	slept = 1;
+	if (!pool_is_free())
+		_exit(5);
+	if (!child_returns) {
+		forks_and_looks(0);
+		return;
+	}
+	pid = fork();
+	if (pid < 0 && errno == EDEADLK)
+		_exit(REFUSED_STATUS);
+	if (pid == 0) {
+		in_handlers_child = 1;
+		if (!pool_in_use())
+			_exit(5);
+		otto_test_on_sleep(forks_in_next_wait);
+	} else if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		off_in_child++;
+}
+
+/*
+ * As many a handler does: cancellation off, and at the end what it was before.
+ * That is "off", the library's own, which the child then finds when it goes on.
+ */
+static void
+forks_after_wait_and_restores(void)
+{
+	int old;
+
+	CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old) == 0);
+	forks_after_wait();
+	CHECK(pthread_setcancelstate(old, NULL) == 0);
+}
+
+static void (*while_waiting)(void) = forks_after_wait;
+
+static void
+sleeps_once(void)
+{
+	if (!slept)			/* not in the inner fork() */
+		otto_test_on_sleep(while_waiting);
+}
+
+static void
+looks_while_waiting(void)
+{
+	int status;
+	pid_t pid;
+
+	otto_free(otto_malloc(10));
+	CHECK(pool_in_use());
+	CHECK(pthread_atfork(sleeps_once, NULL, NULL) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (!slept) {			/* it only yields there */
+		if (pid == 0)
+			_exit(0);
+		skip_if_enabling_ends();
+	}
+	CHECK(slept == 1 + in_handlers_child);
+	CHECK(!off_in_child);
+	CHECK(!cancel_disabled());
+	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+	library_works();
+	CHECK(fork_and_use(cancel_disabled) == 0);
+	CHECK(!cancel_disabled());
+	if (pid == 0)
+		_exit(0);
+	CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+	if (in_handlers_child)
+		_exit(0);
+}
+
+static void
+t_fork_cancel_waiting(void)
+{
+	may_hang(looks_while_waiting, "threads");
+}
+
+static void
+returns_while_waiting(void)
+{
+	child_returns = 1;
+	looks_while_waiting();
+}
+
+static void
+t_fork_cancel_waiting_returns(void)
+{
+	may_hang(returns_while_waiting, "threads");
+}
+
+/* OTTO FIX (#83): cancellation then stayed off for good in that child. */
+static void
+t_fork_cancel_waiting_restored(void)
+{
+	while_waiting = forks_after_wait_and_restores;
+	may_hang(returns_while_waiting, "threads");
+}
+
+/*
+ * OTTO FIX (#84): the library's messages use nothing of stdio.  On Solaris,
+ * fork() holds one of stdio's locks while the handlers run, and an error that
+ * was found there hung instead of ending the program (fork_takes_free_pools).
+ * check_build.sh looks at what the library calls; this at what it prints, for
+ * every kind of format in malloc.c and ottomalloc.c.
+ */
+void	otto_test_message(int, const char *, ...);
+
+/* a pipe: the library prints into the one end, printed() compares */
+static int message_fds[2];
+
+static int
+message(void)
+{
+	CHECK(pipe(message_fds) == 0);
+	return message_fds[1];
+}
+
+static void
+printed(const char *want)
+{
+	char got[1024];
+	size_t len = 0;
+	ssize_t r;
+
+	close(message_fds[1]);
+	while (len < sizeof(got) - 1 && (r = read(message_fds[0], got + len,
+	    sizeof(got) - 1 - len)) > 0)
+		len += (size_t)r;
+	got[len] = '\0';
+	close(message_fds[0]);
+	if (strcmp(got, want) != 0)
+		fprintf(stderr, "printed \"%s\", not \"%s\"\n", got, want);
+	CHECK(strcmp(got, want) == 0);
+}
+
+static void
+t_messages(void)
+{
+	char name[300], want[400];
+
+	otto_test_message(message(), "%s(%d) in ", "prog", 123);
+	printed("prog(123) in ");
+	otto_test_message(message(), "%s(%d) in ", "", -2147483647 - 1);
+	printed("(-2147483648) in ");
+	otto_test_message(message(), "error %d", 0);
+	printed("error 0");
+	otto_test_message(message(), "%zu < %zu, %zu%%", (size_t)0, SIZE_MAX,
+	    (size_t)10);
+	printed(sizeof(size_t) == 8 ? "0 < 18446744073709551615, 10%" :
+	    "0 < 4294967295, 10%");
+	otto_test_message(message(), "[%tu]@%zu/%zu%s", (ptrdiff_t)17,
+	    (size_t)20, (size_t)32, " (double free?)");
+	printed("[17]@20/32 (double free?)");
+	otto_test_message(message(), "%lu-byte, %ld", 65536UL, -1L);
+	printed("65536-byte, -1");
+	otto_test_message(message(), "%hu != %zu, %u", 65535, (size_t)8, 7U);
+	printed("65535 != 8, 7");
+	/* some C libraries' %p says "(nil)", or has no "0x" */
+	otto_test_message(message(), "double free %p", (void *)0xffff0010UL);
+	printed("double free 0xffff0010");
+	/* a file's path, say: not cut */
+	memset(name, 'n', sizeof(name) - 1);
+	name[sizeof(name) - 1] = '\0';
+	snprintf(want, sizeof(want), "%s: line 7\n", name);
+	otto_test_message(message(), "%s: line %d\n", name, 7);
+	printed(want);
+}
+
+/*
+ * OTTO FIX (#74): exit() in a signal handler that interrupted malloc ended in
+ * an error ("recursive call"): the library's destructor wanted every lock.  It
+ * has nothing to do then, nor in a fork(), nor while another thread is using a
+ * pool, for which it waited.
+ */
+static void
+t_exit_in_malloc(void)
+{
+	otto_free(otto_malloc(1));
+	otto_malloc_lock(otto_test_thread_pool());	/* as inside malloc */
+	exit(0);
+}
+
+static void
+exits(void)
+{
+	exit(0);
+}
+
+static void
+t_exit_in_fork_handler(void)
+{
+	otto_free(otto_malloc(1));
+	atfork_prepare_does = exits;
+	(void)fork();
+	_exit(4);
+}
+
+static void *
+keeps_pool_for_good(void *arg)
+{
+	otto_malloc_lock(3);
+	__atomic_store_n(&pool_taken, 1, __ATOMIC_RELEASE);
+	for (;;)
+		pause();
+	return arg;
+}
+
+static void
+t_exit_pool_held(void)
+{
+	pthread_t t;
+
+	alarm(10);			/* a hang fails the test */
+	otto_free(otto_malloc(1));
+	CHECK(pthread_create(&t, NULL, keeps_pool_for_good, NULL) == 0);
+	CHECK(flag_set(&pool_taken, 10));
+	exit(0);
+}
+
+/*
+ * Nor while another thread is inside fork(), which may never end.  The first
+ * version of OTTO FIX #78 waited a second for it here, and that was always in
+ * vain with musl: its fork() does not come back once exit() runs destructors.
+ */
+static void
+never_ends(void)
+{
+	atfork_prepare_does = NULL;
+	__atomic_store_n(&slow_began, 1, __ATOMIC_RELEASE);
+	for (;;)
+		pause();
+}
+
+static void
+notes_sleep(void)
+{
+	slept = 1;
+}
+
+static void
+t_exit_beside_fork(void)
+{
+	pthread_t t;
+
+	alarm(20);			/* a hang fails the test */
+	otto_free(otto_malloc(1));
+	atfork_prepare_does = never_ends;
+	CHECK(pthread_create(&t, NULL, forks_slowly, NULL) == 0);
+	CHECK(flag_set(&slow_began, 10));
+	otto_test_on_sleep(notes_sleep);
+	otto_test_fini();
+	CHECK(!slept);
+	CHECK(!otto_test_holds_lock());
+	_exit(0);
+}
+
+/* the program's exit() ends, too, where the C library's does */
+static void
+exits_beside_fork(void)
+{
+	pthread_t t;
+
+	otto_free(otto_malloc(1));
+	atfork_prepare_does = never_ends;
+	CHECK(pthread_create(&t, NULL, forks_slowly, NULL) == 0);
+	CHECK(flag_set(&slow_began, 10));
+	exit(0);
+}
+
+static void
+t_exit_ends_beside_fork(void)
+{
+	may_hang(exits_beside_fork, "exit");
+}
+
+/*
+ * A signal handler may still fork while exit() runs that destructor.  Only its
+ * child cannot allocate: other threads may have been using the pools.  That is
+ * an error, never a wait.
+ */
+static int moments_to;		/* the handler writes there that it ran */
+
+static void
+forks_and_waits(int sig)
+{
+	int status;
+	pid_t pid;
+
+	(void)sig;
+	pid = fork();
+	if (pid == 0)
+		_exit(0);
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		_exit(6);
+	pid = fork();
+	if (pid == 0) {
+		alarm(10);
+		just_allocates();
+		_exit(0);
+	}
+	if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+	    !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT)
+		_exit(7);
+	dprintf(moments_to, "x");
+}
+
+static void
+t_fork_in_exit(void)
+{
+	struct sigaction sa;
+	char x[8];
+	int fds[2], n, status;
+	pid_t pid;
+
+	otto_free(otto_malloc(1));
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = forks_and_waits;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	CHECK(pipe(fds) == 0);
+	moments_to = fds[1];
+	for (n = 1;; n++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			otto_test_at_moment(n, raise_usr1);
+			exit(0);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (status != 0 && fork_itself("alone") == RUNS_NO_HANDLERS)
+			skip(NO_HANDLERS);
+		CHECK(status == 0);
+		dprintf(fds[1], ".");
+		CHECK(read(fds[0], x, 1) == 1);
+		if (x[0] == '.')
+			break;			/* no such moment */
+		CHECK(read(fds[0], x, 1) == 1 && x[0] == '.');
+	}
+	CHECK(n > otto_test_pool_count());	/* every lock is taken */
+}
+
+/*
+ * OTTO FIX (#70): a lock that could not be taken was taken for one that was:
+ * two threads then worked in one pool.  FreeBSD's pthread_mutex_lock()
+ * allocates at a lock's first use, and fails without memory.
+ */
+static void
+t_lock_fails(void)
+{
+	otto_free(otto_malloc(100));
+	otto_test_lock_fails(otto_test_thread_pool());
+	otto_free(otto_malloc(100));
+}
+
+static void
+t_setup_lock_fails(void)
+{
+	otto_test_lock_fails(-1);
+	otto_free(otto_malloc(100));
+}
+
+static void
+t_fork_lock_fails(void)
+{
+	otto_free(otto_malloc(100));
+	otto_test_lock_fails(3);
+	just_forks();
+}
+
+static void
+t_fork_setup_lock_fails(void)
+{
+	otto_free(otto_malloc(100));
+	otto_test_lock_fails(-1);
+	just_forks();
+}
+
+/*
+ * OTTO FIX (#71): the count of a fork child's unused random bytes is in
+ * writable memory, and was used unchecked: overwritten, it made the library
+ * copy and clear memory out of bounds.  The error must end the program too,
+ * not a thread with a cancellation request pending (cancel_during_error).
+ */
+static void *
+cancelled_bad_random(void *arg)
+{
+	int i;
+
+	otto_free(otto_malloc(1));
+	pthread_cancel(pthread_self());	/* pending: deferred */
+	otto_test_spoil_kleft(300);	/* of 256 */
+	for (i = 0; i < 100; i++)
+		otto_free(otto_malloc(16));
+	return arg;
+}
+
+static void
+t_fork_random_spoiled(void)
+{
+	pthread_t t;
+	char out[512];
+	size_t len = 0;
+	ssize_t r;
+	int fds[2], status;
+	pid_t pid;
+
+	if (!otto_test_kernel_random())
+		skip("built without getentropy(): fork children keep no random "
+		    "bytes of their own");
+	otto_free(otto_malloc(1));
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		CHECK(pthread_create(&t, NULL, cancelled_bad_random,
+		    NULL) == 0);
+		pthread_join(t, NULL);
+		fprintf(stderr, "the program goes on\n");
+		_exit(0);
+	}
+	close(fds[1]);
+	while (len < sizeof(out) - 1 &&
+	    (r = read(fds[0], out + len, sizeof(out) - 1 - len)) > 0)
+		len += (size_t)r;
+	out[len] = '\0';
+	CHECK(waitpid(pid, &status, 0) == pid);
+	fprintf(stderr, "the child ended with status 0x%x and said: %s\n",
+	    (unsigned)status, out);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	CHECK(strstr(out, "random generator's state modified") != NULL);
+}
+
+/*
+ * After an error the program must end at once.  Where the system refuses to
+ * signal the thread as Darwin does (ESRCH), the library signals the process and
+ * waits for that.  A sandbox may refuse both, or only signals to threads, and
+ * then with another error: waiting only gave the other threads a second more,
+ * in the second case if the program handles, ignores or blocks SIGABRT.
+ */
+static int thread_error, all_refused;
+
+static void
+returns_from_signal(int sig)
+{
+	(void)sig;
+}
+
+static void
+others_go_on(void)
+{
+	otto_test_on_sleep(NULL);
+	(void)!write(STDERR_FILENO, "waiting\n", 8);
+}
+
+static void
+frees_twice(void)
+{
+	char *volatile p = otto_malloc(100);
+
+	CHECK(signal(SIGABRT, returns_from_signal) != SIG_ERR);
+	otto_test_on_sleep(others_go_on);
+	otto_test_refuse_signals(thread_error, all_refused);
+	otto_free(p);
+	otto_free(p);
+}
+
+static void
+t_abort_no_signals(void)
+{
+	char out[512];
+	int i, status;
+
+	for (i = 0; i < 6; i++) {
+		if (i == 3)	/* the same if the program catches SIGABRT */
+			signal(SIGABRT, returns_from_signal);
+		/* any signal; any, but as on Darwin; only those to threads */
+		thread_error = i % 3 == 1 ? ESRCH : EPERM;
+		all_refused = i % 3 != 2;
+		status = last_words(frees_twice, out, sizeof(out));
+		fprintf(stderr, "%d: it ended with status 0x%x and said: %s\n",
+		    i, (unsigned)status, out);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+		CHECK(strstr(out, "double free") != NULL);
+		CHECK(strstr(out, "waiting") == NULL);
+	}
+}
+
+/*
+ * A detected error ends the program whatever the rest of it is doing, and by
+ * SIGABRT (OTTO FIX #85).  POSIX lets abort() write out first what stdio still
+ * holds.  FreeBSD's, NetBSD's and Solaris' do: with data for a pipe that nobody
+ * reads, the program never ended, and its other threads went on after an error
+ * in the heap.  Solaris' also waited for the locks of stdio, which fork() holds
+ * while the handlers run, or another thread.  From obsdmalloc's OBM FIX #76.
+ */
+enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, OWN_ABORT,
+	OWN_CRASH, OWN_CRASH_NO_MASK, FULL_PIPE, FULL_STDERR,
+	FULL_STDERR_SIGNALS, FULL_STDERR_NO_MASK, FULL_STDERR_JUMPS,
+	FULL_STDERR_JUMPS_BLOCKED, FULL_STDERR_JUMPS_IGNORED,
+	FULL_STDERR_JUMPS_CAUGHT, FULL_STDERR_JUMPS_FULL_MASK, READER_GONE,
+	READER_GONE_JUMPS, STREAM_LOCKED, IN_FORK, IN_FORK_CAUGHT, ERRORS_IN };
+#define JUMPS(w)	((w) >= FULL_STDERR_JUMPS && \
+			(w) <= FULL_STDERR_JUMPS_FULL_MASK)
+static const char *const error_in_name[] = { "a plain program",
+	"one that catches SIGABRT", "one that blocks it",
+	"one that ignores it", "one whose handler for it makes one, too",
+	"the handler of a program that raised SIGABRT itself",
+	"the handler of a program that crashed",
+	"the handler of one that crashed, installed with signal()",
+	"one with unwritten data for a full pipe",
+	"one whose stderr is a full pipe",
+	"one whose stderr is a full pipe, with signals all the time",
+	"one whose stderr is a full pipe, with signals all the time that it "
+	"may not block",
+	"one whose stderr is a full pipe, and a signal handler jumps out",
+	"one that blocks SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one that ignores SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one that catches SIGABRT, whose stderr is a full pipe, and a signal "
+	"handler jumps out",
+	"one whose stderr is a full pipe, and the handler for a signal to the "
+	"thread jumps out and leaves all signals blocked",
+	"one whose stderr nobody reads any more",
+	"one whose stderr nobody reads any more, and its handler for SIGPIPE "
+	"jumps out",
+	"one whose other thread has locked a stream",
+	"a fork handler", "a fork handler, and the program catches SIGABRT" };
+static int abort_seen[2];		/* a pipe: the handler ran */
+static FILE *locked_stream;
+
+static void
+notes_abort(int sig)
+{
+	(void)sig;
+	(void)!write(abort_seen[1], "x", 1);
+}
+
+static int in_random;		/* the error is one in the random bytes */
+static volatile sig_atomic_t erring;	/* makes_error() has come to it */
+
+static void
+makes_error(void)
+{
+	char *p;
+	int i;
+
+	if (in_random) {	/* in a fork child */
+		otto_free(otto_malloc(1));
+		otto_test_spoil_kleft(300);	/* of 256 */
+		for (i = 0; i < 100; i++)
+			otto_free(otto_malloc(16));
+	}
+	p = otto_malloc(200000);	/* a large block, whatever the page size */
+	otto_free(p);
+	erring = 1;
+	otto_free(p);
+}
+
+/* crash reporters allocate, and the heap is damaged */
+static void
+error_in_handler(int sig)
+{
+	notes_abort(sig);
+	makes_error();
+}
+
+/* a crash reporter that takes a lock of its own: called twice, it waits for
+   itself */
+static void
+crash_handler(int sig)
+{
+	static atomic_flag lock = ATOMIC_FLAG_INIT;
+
+	(void)sig;
+	while (atomic_flag_test_and_set(&lock))
+		usleep(1000);
+	makes_error();
+}
+
+static sigjmp_buf out_of_error;
+
+static void
+jumps_out(int sig)
+{
+	struct itimerval again = { { 0, 0 }, { 0, 30000 } };
+
+	if (!erring && sig == SIGALRM)	/* a busy machine: not there yet */
+		(void)setitimer(ITIMER_REAL, &again, NULL);
+	else
+		siglongjmp(out_of_error, 1);
+}
+
+static void *
+interrupts(void *arg)
+{
+	while (!erring)
+		usleep(1000);
+	usleep(30000);
+	(void)pthread_kill(*(pthread_t *)arg, SIGINT);
+	for (;;)
+		pause();
+	return arg;
+}
+
+static void *
+locks_stream(void *arg)
+{
+	flockfile(locked_stream);
+	*(volatile char *)arg = 1;
+	for (;;)
+		pause();
+	return arg;
+}
+
+/*
+ * A signal every half a millisecond, for as long as this process lives, but
+ * 15 s at most.  From another process: a timer may tick only 100 times a second
+ * (NetBSD).
+ */
+static void
+signals_all_the_time(void)
+{
+	struct timespec t0, t;
+	struct sigaction sa;
+	pid_t target = getpid(), pid;
+	long i, us;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = returns_from_signal;
+	sa.sa_flags = SA_RESTART;
+	CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid > 0)
+		return;
+	CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+	for (i = 1; i < 30000 && getppid() == target; i++) {
+		(void)kill(target, SIGALRM);
+		do {
+			CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+			us = (t.tv_sec - t0.tv_sec) * 1000000 +
+			    (t.tv_nsec - t0.tv_nsec) / 1000;
+		} while (us < i * 500);
+	}
+	_exit(0);
+}
+
+static void
+error_in(enum error_in where)
+{
+	static volatile char locked;
+	static char block[4096];
+	struct itimerval every = { { 0, 1000 }, { 0, 30000 } };
+	struct sigaction sa;
+	sigset_t set;
+	pthread_t t, self = pthread_self();
+	int fds[2];
+
+	/* only what goes wrong is to be seen */
+	CHECK(dup2(open("/dev/null", O_WRONLY), STDERR_FILENO) ==
+	    STDERR_FILENO);
+	if (where == CAUGHT || where == IN_FORK_CAUGHT ||
+	    where == FULL_STDERR_JUMPS_CAUGHT)
+		signal(SIGABRT, notes_abort);
+	if (where == IGNORED || where == FULL_STDERR_JUMPS_IGNORED)
+		signal(SIGABRT, SIG_IGN);
+	if (where == HANDLER_FAILS) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = error_in_handler;
+		sa.sa_flags = SA_NODEFER;
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+	}
+	if (where == BLOCKED || where == FULL_STDERR_JUMPS_BLOCKED) {
+		sigemptyset(&set);
+		sigaddset(&set, SIGABRT);
+		CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0);
+	}
+	if (where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK)
+		signals_all_the_time();
+	if (where == OWN_ABORT || where == OWN_CRASH ||
+	    where == OWN_CRASH_NO_MASK) {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = crash_handler;
+		if (where == OWN_CRASH) {	/* the others: as signal() */
+			sigaddset(&sa.sa_mask, SIGABRT);
+			sigaddset(&sa.sa_mask, SIGSEGV);
+		}
+		CHECK(sigaction(SIGABRT, &sa, NULL) == 0);
+		CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+		(void)raise(where == OWN_ABORT ? SIGABRT : SIGSEGV);
+		_exit(4);
+	}
+	if (where == READER_GONE || where == READER_GONE_JUMPS) {
+		CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		signal(SIGPIPE, where == READER_GONE ? SIG_DFL : jumps_out);
+		if (where == READER_GONE_JUMPS)
+			signal(SIGABRT, notes_abort);
+	}
+	if (where == FULL_PIPE || where == FULL_STDERR ||
+	    where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK ||
+	    JUMPS(where)) {
+		CHECK(pipe(fds) == 0);
+		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+		while (write(fds[1], block, sizeof(block)) > 0)
+			;
+		while (write(fds[1], block, 1) > 0)
+			;
+		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+		if (where != FULL_PIPE)
+			CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		else {
+			locked_stream = fdopen(fds[1], "w");
+			CHECK(locked_stream != NULL &&
+			    fputs("x", locked_stream) >= 0);
+		}
+	}
+	if (where == STREAM_LOCKED || where == IN_FORK ||
+	    where == IN_FORK_CAUGHT) {	/* the last two: a second thread */
+		locked_stream = fopen("/dev/null", "w");
+		CHECK(locked_stream != NULL && fputs("x", locked_stream) >= 0);
+		CHECK(pthread_create(&t, NULL, locks_stream,
+		    (void *)&locked) == 0);
+		while (!locked)
+			usleep(1000);
+	}
+	if (where == IN_FORK || where == IN_FORK_CAUGHT) {
+		CHECK(pthread_atfork(makes_error, NULL, NULL) == 0);
+		(void)fork();
+	} else if (sigsetjmp(out_of_error,
+	    where != FULL_STDERR_JUMPS_FULL_MASK) == 0) {
+		if (where == FULL_STDERR_JUMPS_FULL_MASK) {
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = jumps_out;
+			(void)sigfillset(&sa.sa_mask);
+			CHECK(sigaction(SIGINT, &sa, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, interrupts, &self) ==
+			    0);
+		} else if (JUMPS(where)) {
+			signal(SIGALRM, jumps_out);
+			/* only one that waits already: the program's handler
+			   for SIGABRT runs with the others open */
+			if (where == FULL_STDERR_JUMPS_CAUGHT)
+				every.it_interval.tv_usec = 0;
+			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		}
+		if (where == FULL_STDERR_NO_MASK)	/* as a sandbox may */
+			otto_test_refuse_mask();
+		makes_error();
+	}
+	_exit(3);
+}
+
+/* no_abort: the C library's abort() is not needed for it, either */
+static void
+errors_end_program(int no_abort, unsigned int cases)
+{
+	int bad = 0, i, status, tries, most = 1000;
+	pid_t pid, ended;
+	char x[4];
+
+	for (i = 0; i < ERRORS_IN; i++) {
+		if (!(cases & 1U << i))
+			continue;
+		CHECK(pipe(abort_seen) == 0);
+		CHECK(fcntl(abort_seen[0], F_SETFL, O_NONBLOCK) == 0);
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			if (no_abort)
+				otto_test_no_abort(1);
+			error_in((enum error_in)i);
+		}
+		for (tries = ended = 0; tries < most && ended == 0; tries++) {
+			ended = waitpid(pid, &status, WNOHANG);
+			if (ended == 0)
+				usleep(10000);
+		}
+		if (ended == 0) {
+			(void)kill(pid, SIGKILL);
+			CHECK(waitpid(pid, &status, 0) == pid);
+			fprintf(stderr, "an error in %s does not end it\n",
+			    error_in_name[i]);
+			bad++;
+			most = 100;	/* it has failed: be quick now */
+		} else if (i == IN_FORK_CAUGHT && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGKILL) {
+			;	/* the last step where fork() blocks SIGABRT */
+		} else if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "an error in %s ended it with status "
+			    "%#x\n", error_in_name[i], (unsigned)status);
+			bad++;
+		}
+		/* the handler runs once, as with abort() */
+		if ((i == CAUGHT || i == HANDLER_FAILS ||
+		    i == FULL_STDERR_JUMPS_CAUGHT) &&
+		    read(abort_seen[0], x, sizeof(x)) != 1) {
+			fprintf(stderr, "the handler for SIGABRT of %s did not "
+			    "run once\n", error_in_name[i]);
+			bad++;
+		}
+		close(abort_seen[0]);
+		close(abort_seen[1]);
+	}
+	CHECK(!bad);
+}
+
+static void
+t_error_ends_program(void)
+{
+	errors_end_program(0, ~0U);
+}
+
+/*
+ * The message arrives wherever stderr takes it in time, although poll() may
+ * say that it does not (a socket in part full, on Linux and Solaris), and
+ * although signals interrupt the wait for a slow reader.  In a pipe in packet
+ * mode (Linux) each write() takes a slot: a message in pieces waited for the
+ * second one, for good.
+ */
+enum message_to { SOCKET, PACKETS, SLOW_READER, TERMINAL, PLAIN_FILE,
+	MESSAGES_TO };
+static const char *const message_to_name[] = { "a socket that is a third full",
+	"a pipe with room for one packet", "a pipe whose reader is slow",
+	"a terminal", "a file" };
+
+static int
+fill_fd(int fd, size_t most)
+{
+	static char block[1000];
+	size_t n = 0;
+	ssize_t r;
+
+	while (n < most && (r = write(fd, block, sizeof(block))) > 0)
+		n += (size_t)r;
+	return (int)n;
+}
+
+/* returns 1 if the message arrived, 0 if not, -1 if there is no such stderr */
+static int
+message_arrives(enum message_to where, int *status)
+{
+	static char got[1 << 20];
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], full, tries;
+	pid_t pid, ended = 0;
+
+	if (where == SOCKET) {
+#ifdef OTTO_HAVE_SEND
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+#else
+		return -1;
+#endif
+	} else if (where == PACKETS) {
+#ifdef O_DIRECT
+		if (pipe2(fds, O_DIRECT) != 0)
+			return -1;
+#else
+		return -1;
+#endif
+	} else if (where == TERMINAL) {
+		fds[0] = posix_openpt(O_RDWR | O_NOCTTY);
+		if (fds[0] == -1 || grantpt(fds[0]) != 0 ||
+		    unlockpt(fds[0]) != 0 || ptsname(fds[0]) == NULL)
+			return -1;
+		fds[1] = open(ptsname(fds[0]), O_RDWR | O_NOCTTY);
+		if (fds[1] == -1)
+			return -1;
+	} else if (where == PLAIN_FILE) {
+		char name[] = "/tmp/ottotest.XXXXXX";
+
+		fds[1] = mkstemp(name);
+		if (fds[1] == -1)
+			return -1;
+		fds[0] = open(name, O_RDONLY);
+		CHECK(unlink(name) == 0 && fds[0] != -1);
+	} else
+		CHECK(pipe(fds) == 0);
+	CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK) == 0);
+	full = where < TERMINAL ? fill_fd(fds[1], (size_t)-1) : 0;
+	while (where == SLOW_READER && write(fds[1], "", 1) > 0)
+		;		/* no room for the message (Solaris) */
+	if (where == SOCKET) {
+		for (r = tries = 0; r == 0 && tries < 500; tries++) {
+			while (read(fds[0], got, sizeof(got)) > 0)
+				;	/* Solaris: not all at once */
+			r = fill_fd(fds[1], (size_t)full / 3);
+			if (r == 0)
+				usleep(10000);
+		}
+		CHECK(r > 0);
+	} else if (where == PACKETS)
+		CHECK(read(fds[0], got, 1000) == 1000);
+	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) & ~O_NONBLOCK) ==
+	    0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		if (where == SLOW_READER)
+			signals_all_the_time();
+		makes_error();
+		_exit(3);
+	}
+	if (where != TERMINAL)	/* what it holds may be lost at the last close */
+		close(fds[1]);
+	if (where == SLOW_READER)
+		usleep(50000);
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, status, WNOHANG);
+		if (where == SLOW_READER || ended != 0)
+			while (n < sizeof(got) - 1 && (r = read(fds[0], got + n,
+			    sizeof(got) - 1 - n)) > 0)
+				n += (size_t)r;
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0) {
+		(void)kill(pid, SIGKILL);
+		CHECK(waitpid(pid, status, 0) == pid);
+	}
+	close(fds[0]);
+	if (where == TERMINAL)
+		close(fds[1]);
+	for (full = 0; (size_t)full + 9 <= n; full++)
+		if (memcmp(got + full, "in free()", 9) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+t_error_message_arrives(void)
+{
+	int bad = 0, i, r, status = 0, tries;
+
+	for (i = 0; i < MESSAGES_TO; i++) {
+		/* a busy machine may be too slow for the slow reader */
+		tries = i == SLOW_READER ? 10 : 1;
+		do
+			r = message_arrives((enum message_to)i, &status);
+		while (r == 0 && --tries > 0);
+		if (r == -1) {
+			fprintf(stderr, "%s: there is none here\n",
+			    message_to_name[i]);
+			continue;
+		}
+		if (r == 0 || !WIFSIGNALED(status) ||
+		    WTERMSIG(status) != SIGABRT) {
+			fprintf(stderr, "the message to %s %s, status %#x\n",
+			    message_to_name[i], r ? "arrived" : "was lost",
+			    (unsigned)status);
+			bad++;
+		}
+	}
+	usleep(50000);		/* signals_all_the_time() ends */
+	CHECK(!bad);
+}
+
+/* A very long program name leaves room for the message itself. */
+static void
+t_error_long_name(void)
+{
+	static char name[2000];
+	char out[1024];
+	size_t n = 0;
+	ssize_t r;
+	int fds[2], status;
+	pid_t pid;
+
+	memset(name, 'n', sizeof(name) - 1);
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		execl(self_path, name, "lock_reentry", (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	while (n < sizeof(out) - 1 &&
+	    (r = read(fds[0], out + n, sizeof(out) - 1 - n)) > 0)
+		n += (size_t)r;
+	out[n] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (!WIFSIGNALED(status) || strstr(out, "recursive call") == NULL)
+		fprintf(stderr, "it ended with status %#x and said: %s\n",
+		    (unsigned)status, out);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	CHECK(strstr(out, "recursive call") != NULL);
+	if (strspn(out, "n") < 200)	/* Solaris: 127 */
+		skip("the C library cuts a program's name short here itself");
+}
+
+static void
+t_error_without_abort(void)
+{
+	errors_end_program(1, ~0U);
+}
+
+#ifdef CLONE_NEWPID
+/*
+ * Linux ignores every signal that process 1 of a container sends itself and
+ * does not catch, SIGKILL too: only the trap that ends abort() is left.  If the
+ * program catches the trap's signal and the handler returns, the trap comes
+ * again, for good.
+ */
+static int
+error_ends_pid1(int catches, int old_abort)
+{
+	pid_t pid, ended = 0;
+	int status, tries;
+
+	if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0)
+		return 77;
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (catches) {
+			signal(SIGSEGV, returns_from_signal);
+			signal(SIGBUS, returns_from_signal);
+			signal(SIGILL, returns_from_signal);
+			signal(SIGTRAP, returns_from_signal);
+		}
+		if (old_abort)
+			otto_test_no_abort(2);
+		if (getpid() == 1)
+			makes_error();
+		_exit(3);
+	}
+	for (tries = 0; tries < 1000 && ended == 0; tries++) {
+		ended = waitpid(pid, &status, WNOHANG);
+		if (ended == 0)
+			usleep(10000);
+	}
+	if (ended == 0)
+		(void)kill(pid, SIGKILL);	/* from outside it works */
+	return ended == pid && WIFSIGNALED(status) ? 0 : 1;
+}
+
+static void
+errors_end_pid1(int old_abort)
+{
+	int catches, status, bad = 0;
+	pid_t pid;
+
+	for (catches = 0; catches < 2; catches++) {
+		pid = fork();		/* one such container for each process */
+		CHECK(pid >= 0);
+		if (pid == 0)
+			_exit(error_ends_pid1(catches, old_abort));
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFEXITED(status));
+		if (WEXITSTATUS(status) == 77)
+			skip("this program may not make a PID namespace here");
+		if (WEXITSTATUS(status) != 0) {
+			fprintf(stderr, "an error in process 1 of a container "
+			    "did not end it%s\n", catches ? ", which catches "
+			    "the signals of faults" : "");
+			bad++;
+		}
+	}
+	CHECK(!bad);
+}
+
+static void
+t_error_ends_pid1(void)
+{
+	errors_end_pid1(0);
+}
+
+/* glibc's abort() before 2.41 (a stand-in for it) */
+static void
+t_old_abort_ends_pid1(void)
+{
+	errors_end_pid1(1);
+}
+#endif
+
+#ifdef HAVE_RAW_FORK
+/*
+ * An error in a child made past the C library's fork() ends that child, not its
+ * parent.  musl's raise(), pthread_kill() and abort() signal the thread ID that
+ * the library remembers, which there is one of the parent's, and FreeBSD's
+ * pthread_kill() does nothing at all.  From obsdmalloc.
+ */
+static void
+t_raw_fork_error_spares_parent(void)
+{
+	pid_t parent, child;
+	sigset_t set;
+	int control, status;
+
+	otto_free(otto_malloc(1));
+	parent = fork();
+	CHECK(parent >= 0);
+	if (parent == 0) {
+		child = raw_fork();
+		CHECK(child >= 0);
+		if (child == 0) {
+			makes_error();
+			_exit(3);
+		}
+		CHECK(waitpid(child, &status, 0) == child);
+		CHECK(WIFSIGNALED(status));	/* it ended, in any case */
+		if (WTERMSIG(status) == SIGABRT)
+			_exit(0);
+		child = raw_fork();		/* and without an error? */
+		CHECK(child >= 0);
+		if (child == 0) {
+			sigemptyset(&set);
+			(void)pthread_sigmask(SIG_BLOCK, &set, NULL);
+			_exit(0);
+		}
+		CHECK(waitpid(child, &control, 0) == child);
+		if (control == status)
+			_exit(4);
+		fprintf(stderr, "the child ended with status %#x\n",
+		    (unsigned)status);
+		_exit(1);
+	}
+	CHECK(waitpid(parent, &status, 0) == parent);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 4)
+		skip("the C library's own pthread_sigmask() crashes in such a "
+		    "child here; the parent goes on");
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "the parent was ended by signal %d\n",
+		    WTERMSIG(status));
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
+static void
+t_random_error_ends(void)
+{
+	if (!otto_test_kernel_random())
+		skip("built without getentropy(): fork children keep no random "
+		    "bytes of their own");
+	otto_free(otto_malloc(1));
+	in_random = 1;
+	errors_end_program(0, 1U << PLAIN | 1U << HANDLER_FAILS |
+	    1U << FULL_STDERR);
+}
+
+/*
+ * OTTO FIX (#76): a signal handler that allocates while this thread takes
+ * random bytes from those that the kernel gave: both got the same ones, or the
+ * thread got zeros.
+ */
+static unsigned char handlers_random[32];
+
+static void
+takes_random(void)
+{
+	otto_test_random(handlers_random, sizeof(handlers_random));
+}
+
+static int
+random_in_random(void)
+{
+	static const unsigned char zeros[32];
+	unsigned char b[32], later[256];
+	int i;
+
+	for (i = 0; i < 30; i++) {	/* the kernel gives 256 at a time */
+		memset(handlers_random, 0, sizeof(handlers_random));
+		otto_test_in_random(takes_random);
+		otto_test_random(b, sizeof(b));
+		CHECK(memcmp(handlers_random, zeros, 32) != 0);
+		CHECK(memcmp(b, zeros, 32) != 0);
+		CHECK(memcmp(b, handlers_random, 32) != 0);
+	}
+	for (i = 0; i < 8; i++)		/* nor zeros left behind */
+		otto_test_random(later + 32 * i, 32);
+	for (i = 0; i < 8; i++)
+		CHECK(memcmp(later + 32 * i, zeros, 32) != 0);
+	return 0;
+}
+
+static void
+t_fork_random_reentry(void)
+{
+	if (!otto_test_kernel_random())
+		skip("built without getentropy(): fork children keep no random "
+		    "bytes of their own");
+	otto_free(otto_malloc(1));
+	CHECK(fork_and_use(random_in_random) == 0);
+}
+
+/*
+ * OTTO FIX (#79): the same moment, and the signal handler forks.  The thread
+ * went on with the bytes that it had seen, in the parent and in the child: both
+ * had the same ones, now and later.
+ */
+static pid_t forked_inside;
+
+static void
+forks_inside(void)
+{
+	forked_inside = fork();
+}
+
+static int
+fork_in_random(void)
+{
+	unsigned char mine[64], childs[64];
+	int fds[2], i, status;
+
+	for (i = 0; i < 10; i++) {	/* the kernel gives 256 at a time */
+		CHECK(pipe(fds) == 0);
+		forked_inside = -1;
+		otto_test_in_random(forks_inside);
+		otto_test_random(mine, 32);
+		otto_test_random(mine + 32, 32);
+		CHECK(forked_inside >= 0);
+		if (forked_inside == 0)
+			_exit(write(fds[1], mine, 64) == 64 ? 0 : 1);
+		CHECK(read(fds[0], childs, 64) == 64);
+		CHECK(waitpid(forked_inside, &status, 0) == forked_inside);
+		CHECK(status == 0);
+		close(fds[0]);
+		close(fds[1]);
+		CHECK(memcmp(mine + 32, childs + 32, 32) != 0);
+		CHECK(memcmp(mine, childs, 32) != 0);
+	}
+	return 0;
+}
+
+static void
+t_fork_random_inside(void)
+{
+	if (!otto_test_kernel_random())
+		skip("built without getentropy(): fork children keep no random "
+		    "bytes of their own");
+	otto_free(otto_malloc(1));
+	CHECK(fork_and_use(fork_in_random) == 0);
+}
+
+/*
+ * OTTO FIX (#81): where the library's constructor could not register the fork
+ * handlers, the process may be a child that has run none.  Its random bytes
+ * must come from the kernel, not from the C library's generator, whose lock may
+ * be held for good there (OTTO FIX #37).
+ */
+static void
+t_late_handlers_random(void)
+{
+	int i;
+
+	if (!otto_test_kernel_random())
+		skip("built without getentropy(): there is no other source");
+	otto_test_handlers_pending();
+	otto_test_set_random(counts_libc_draws);
+	for (i = 0; i < 1000; i++)
+		otto_free(otto_malloc(16));
+	fprintf(stderr, "%d draws from the C library's generator\n",
+	    libc_draws);
+	CHECK(libc_draws == 0);
+	CHECK(fork_and_use(NULL) == 0);
+}
+
+/*
+ * OTTO FIX (#82): the library's constructor uses the C library's random
+ * generator once, so that its first use is never inside a fork().  But not
+ * before the threads library is ready, in a static program on FreeBSD or
+ * DragonFly: that first use may take a lock or open a file, which crashes
+ * there then.  The library works all the same, also for a constructor that
+ * comes earlier still.
+ */
+static void
+t_ctor_draws(void)
+{
+	CHECK(libc_draws > 0);
+}
+
+static void
+t_ctor_draws_not_ready(void)
+{
+	void *p;
+
+	CHECK(libc_draws == 0);
+	CHECK((p = otto_malloc(100)) != NULL);
+	memset(p, 1, 100);
+	otto_test_threads_late(0);	/* now that constructor has run */
+	otto_free(p);
+	library_works();
+	CHECK(fork_and_use(NULL) == 0);
+}
+
+/*
+ * Start this program again, with only one argument, and read what it writes
+ * on standard output and standard error.  Returns the status waitpid() gives.
+ */
+static int
+run_self(const char *arg, char *out, size_t outsz)
+{
+	char drain[256];
+	size_t n = 0;
+	ssize_t r;
+	pid_t pid;
+	int fds[2], st;
+
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (dup2(fds[1], 1) < 0 || dup2(fds[1], 2) < 0)
+			_exit(126);
+		close(fds[0]);
+		close(fds[1]);
+		execl(self_path, self_path, arg, (char *)NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	while ((r = read(fds[0], n < outsz - 1 ? out + n : drain,
+	    n < outsz - 1 ? outsz - 1 - n : sizeof(drain))) != 0) {
+		if (r < 0) {
+			CHECK(errno == EINTR);
+			continue;
+		}
+		if (n < outsz - 1)
+			n += (size_t)r;
+	}
+	out[n] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &st, 0) == pid);
+	return st;
+}
+
+/*
+ * OTTO FIX (#54): a set-ID program ignores OTTO_MALLOC_OPTIONS, but passed it
+ * on: a program that it starts, once it has taken on its new IDs for good,
+ * obeyed the options of whoever started the first.  Twice in the
+ * environment, since a shell passes on the last one.  OTTO_TEST_SETID=1 makes
+ * test builds act as in a set-ID program.
+ */
+static void
+t_setid_env(void)
+{
+	char out[512];
+	int st;
+
+	CHECK(setenv("OTTO_MALLOC_OPTIONS", "cfgujm", 1) == 0);
+	st = run_self(PRINT_ENV, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK(strcmp(out, "OTTO_MALLOC_OPTIONS=cfgujm\n"
+	    "OTTO_MALLOC_OPTIONS=second\n") == 0);
+	CHECK(setenv("OTTO_TEST_SETID", "1", 1) == 0);
+	st = run_self(PRINT_ENV, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	if (strstr(out, "cfgujm") != NULL || strstr(out, "second") != NULL)
+		fprintf(stderr, "passed on: %s", out);
+	CHECK(strcmp(out, "OTTO_MALLOC_OPTIONS=\nOTTO_MALLOC_OPTIONS=\n") == 0);
+}
+
+/* ... and it does ignore them, without a word. */
+static void
+t_setid_ignores_env(void)
+{
+	char out[512];
+	int st;
+
+	CHECK(setenv("OTTO_MALLOC_OPTIONS", "X", 1) == 0);
+	st = run_self(TRY_X, out, sizeof(out));
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+	CHECK(setenv("OTTO_TEST_SETID", "1", 1) == 0);
+	st = run_self(TRY_X, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && out[0] == '\0');
+}
+
+/*
+ * OTTO FIX (#58): getauxval() returns 0 for an entry that the kernel did not
+ * give, too: AT_SECURE missing was taken for "not a set-ID program".
+ */
+static void
+t_no_at_secure(void)
+{
+	char out[1024];
+	int st, auxv = 0;
+
+	(void)otto_test_issetugid(&auxv);
+	if (!auxv)
+		skip("the set-ID test here does not ask getauxval()");
+	CHECK(setenv("OTTO_TEST_SETID", "missing", 1) == 0);
+	CHECK(otto_test_issetugid(&auxv) == -1);
+	/* nothing to ignore: nothing to say */
+	CHECK(unsetenv("OTTO_MALLOC_OPTIONS") == 0);
+	st = run_self(TRY_X, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && out[0] == '\0');
+	CHECK(setenv("OTTO_MALLOC_OPTIONS", "X", 1) == 0);
+	st = run_self(TRY_X, out, sizeof(out));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	CHECK(strstr(out, "OTTO_MALLOC_OPTIONS ignored") != NULL);
+}
+
+static void
+t_setid_errno(void)
+{
+	int plain, auxv;
+
+	errno = 0;
+	plain = otto_test_issetugid(&auxv);
+	CHECK(errno == 0);
+	/* the program's own errno neither changes the answer nor is changed */
+	errno = ENOENT;
+	CHECK(otto_test_issetugid(&auxv) == plain);
+	CHECK(errno == ENOENT);
+}
+
+/*
+ * Every way to give memory back or to resize it, for every kind of block.
+ * Most mistakes found in this code were in one such path that forgot what the
+ * others do.  After each step, in all the memory that belonged to the block
+ * and can still be read, outside the block that is live now:
+ * - no canary is left (option C) but the live block's own;
+ * - nothing is left of the program's data, where the interface says that it
+ *   is cleared: freezero(), recallocarray(), malloc_conceal()'s blocks;
+ * and the live block holds the data it should.  A step that fails must leave
+ * the block as it was.  The system may refuse to close pages (1), to unmap
+ * them (2), or both (3).
+ */
+enum { W_FREE, W_FREEZERO, W_FREEZERO_PART, W_RECALLOC_LESS, W_RECALLOC_MORE,
+    W_HALF, W_LESS, W_SOME, W_DOUBLE, W_PAGE, W_WAYS };
+static const char *way_name[W_WAYS] = { "free", "freezero",
+    "freezero of a part", "recallocarray to half",
+    "recallocarray to double", "realloc to half", "realloc to 1 less",
+    "realloc to a little more", "realloc to double", "realloc to a page - 15" };
+#define SECRET	0x5a
+
+static int closed_errno;	/* what reading a closed page gives here */
+
+/* Read memory that may be closed or gone: -1 if it cannot be read. */
+static int
+peek(int *fd, uintptr_t at, unsigned char *buf, size_t n)
+{
+	ssize_t got = write(fd[1], (const void *)at, n);
+
+	if (got == -1) {
+		/*
+		 * Any other error would pass for a closed page.  Linux leaves
+		 * an empty entry in the pipe, which would fill it in the end.
+		 */
+		if (closed_errno == 0)
+			closed_errno = errno;
+		CHECK(errno == closed_errno);
+		CHECK(read(fd[0], buf, n) <= 0);
+		return -1;
+	}
+	CHECK(got == (ssize_t)n && read(fd[0], buf, n) == got);
+	return 0;
+}
+
+/*
+ * Fill a block with the program's data, or count how much of it is still
+ * there: of a long one the ends and the middle only.
+ */
+static size_t
+secret(unsigned char *p, size_t n, size_t upto, int fill)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, from, to;
+
+	for (i = 0; i < 3; i++) {
+		from = i == 0 ? 0 : i == 1 ? n / 2 - pg : n - 2 * pg;
+		to = from + 2 * pg;
+		if (n <= 16 * pg) {
+			from = 0;
+			to = n;
+			i = 3;
+		}
+		if (to > upto)
+			to = upto;
+		if (fill)
+			memset(p + from, SECRET, to - from);
+		for (; !fill && from < to; from++)
+			if (p[from] != SECRET)
+				return from;
+	}
+	return upto;
+}
+
+struct relblock {
+	unsigned char	*p;		/* the block, NULL: gone */
+	size_t		 n;		/* as asked for */
+	int		 conceal;
+	uintptr_t	 mem[2];	/* all that belongs to it */
+};
+
+/* What is wrong with the memory of block o, now that l is live?  NULL: nothing */
+static const char *
+left_behind(int *fd, const struct relblock *o, const struct relblock *l,
+    int cleared, uintptr_t *where)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, step, canary = 0, data = 0;
+	uintptr_t at, a, live = (uintptr_t)l->p, end = live + l->n, own = 0;
+	uintptr_t old = (uintptr_t)o->p;
+	static unsigned char buf[4096];
+
+	/*
+	 * A block that shrinks by less than half may stay as it is, its size
+	 * and its canary too: malloc_usable_size() says where that is.
+	 */
+	if (l->p != NULL)
+		own = live + otto_malloc_usable_size(l->p);
+
+	for (at = o->mem[0]; at < o->mem[1]; at += step) {
+		step = sizeof(buf) - at % sizeof(buf);
+		if (step > o->mem[1] - at)
+			step = o->mem[1] - at;
+		/* of long blocks, the ends, and around the old and new end */
+		if (at > o->mem[0] + 3 * pg && at + 4 * pg < o->mem[1] &&
+		    (at + pg < old + o->n || at > old + o->n + pg) &&
+		    (l->p == NULL || at + pg < end || at > end + pg))
+			continue;
+		if (peek(fd, at, buf, step) == -1) {
+			canary = data = 0;
+			continue;
+		}
+		for (i = 0; i < step; i++) {
+			a = at + i;
+			*where = a;
+			if (l->p != NULL && a >= own && a < own + 32)
+				canary = 0;	/* its own */
+			else if (buf[i] == SECRET)
+				;	/* four canary bytes may be this too */
+			else if (buf[i] == otto_test_canary((void *)a)) {
+				if (++canary == 4)
+					return "a canary";
+			} else
+				canary = 0;
+			/* if it is gone, or moved: all that belonged to it */
+			if (cleared && (l->p == NULL || live != old ||
+			    (a >= old && a < old + o->n)) &&
+			    !(l->p != NULL && a >= live && a < end) &&
+			    buf[i] == SECRET) {
+				if (++data == 4)
+					return "data";
+			} else
+				data = 0;
+		}
+	}
+	/* and what the block brought along from its old place, past its data */
+	for (at = live + (l->n < o->n ? l->n : o->n), canary = 0;
+	    l->p != NULL && live != old && at < own && at < live + o->n + 32;
+	    at++) {
+		*where = old + (at - live);
+		if (*(unsigned char *)at != otto_test_canary((void *)*where))
+			canary = 0;
+		else if (++canary == 4)
+			return "copied, a canary";
+	}
+	return NULL;
+}
+
+/* One step; the block afterwards in b (p NULL: gone).  0: nothing to do */
+static int
+release_step(int *fd, struct relblock *b, int way, int refuse, char *what,
+    size_t whatsz)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, keep, lock;
+	struct relblock o = *b;
+	const char *wrong;
+	uintptr_t at = 0;
+	int cleared = b->conceal;
+
+	if (way >= W_RECALLOC_LESS && b->n < 40)
+		return 0;
+	secret(b->p, b->n, b->n, 1);
+	CHECK(otto_test_extent(b->p, o.mem) == 1);
+	/*
+	 * Linux clears pages that it is told to take back, and so hides what
+	 * the library left there, unless they are locked.
+	 */
+	lock = refuse && o.mem[1] - o.mem[0] <= 6 * pg ? b->n : 0;
+	if (lock)
+		(void)mlock(b->p, lock);
+	otto_test_nomem(-1, refuse);
+	switch (way) {
+	case W_FREE:
+		otto_free(b->p);
+		b->n = 0;
+		break;
+	case W_FREEZERO:
+		otto_freezero(b->p, b->n);
+		b->n = 0;
+		cleared = 1;
+		break;
+	case W_FREEZERO_PART:
+		otto_freezero(b->p, b->n > 10 ? 10 : b->n);
+		b->n = 0;
+		break;
+	case W_RECALLOC_LESS:
+	case W_RECALLOC_MORE:
+		b->n = way == W_RECALLOC_LESS ? b->n / 2 : b->n * 2;
+		b->p = otto_recallocarray(b->p, o.n, b->n, 1);
+		cleared = 1;
+		break;
+	default:
+		b->n = way == W_HALF ? b->n / 2 : way == W_LESS ? b->n - 1 :
+		    way == W_SOME ? b->n + b->n / 9 : way == W_DOUBLE ? b->n * 2 :
+		    pg - 15;
+		b->p = otto_realloc(b->p, b->n);
+		break;
+	}
+	otto_test_nomem(-1, 0);
+	if (b->n == 0)
+		b->p = NULL;
+	else if (b->p == NULL) {	/* failed: it is still there, whole */
+		CHECK(refuse);
+		*b = o;
+	}
+	keep = b->n < o.n ? b->n : o.n;
+	if ((i = keep == 0 ? 0 : secret(b->p, o.n, keep, 0)) < keep)
+		snprintf(what, whatsz, "byte %zu of %zu is lost", i, b->n);
+	else if ((wrong = left_behind(fd, &o, b, cleared, &at)) != NULL) {
+		snprintf(what, whatsz, "%s left at byte %ld", wrong,
+		    (long)(at - (uintptr_t)o.p));
+	}
+	if (lock)
+		(void)munlock(o.p, lock);
+	return 1;
+}
+
+static void
+t_release_ways(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), k, bad = 0, steps = 0;
+	size_t pairs = 0;
+	const struct { size_t align, n; } kind[] = {
+		{ 0, 1 }, { 0, 16 }, { 0, 100 }, { 0, 193 }, { 0, 900 },
+		{ 0, pg / 4 }, { 0, pg / 2 - 7 }, { 0, pg / 2 },
+		{ 0, pg / 2 + 1 }, { 0, pg - 100 }, { 0, pg - 16 },
+		{ 0, pg - 1 }, { 0, pg }, { 0, pg + 1 }, { 0, 2 * pg - 20 },
+		{ 0, 3 * pg + 100 }, { 0, 40 * pg + 5 }, { 0, 600 * pg + 7 },
+		{ 256, 100 }, { 256, pg / 4 * 3 }, { pg, 100 },
+		{ pg, pg - 100 }, { pg, pg - 15 }, { 4 * pg, 2 * pg + 5 },
+	};
+	int fd[2], w1, w2, r1, r2, conceal;
+	char what[100];
+	unsigned char *page;
+	struct relblock b;
+
+	CHECK(pipe(fd) == 0);
+	CHECK(fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0);
+	CHECK(fcntl(fd[1], F_SETFL, O_NONBLOCK) == 0);
+	page = mmap(NULL, pg, PROT_NONE
+#ifdef PROT_MPROTECT
+	    | PROT_MPROTECT(PROT_READ | PROT_WRITE)	/* NetBSD: to be opened */
+#endif
+	    , MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(page != MAP_FAILED);
+	CHECK(peek(fd, (uintptr_t)page, (unsigned char *)what, 10) == -1);
+	CHECK(closed_errno != EAGAIN && closed_errno != EINTR);
+	CHECK(mprotect(page, pg, PROT_READ) == 0);
+	CHECK(peek(fd, (uintptr_t)page, (unsigned char *)what, 10) == 0);
+	otto_free(otto_malloc(1));
+	for (k = 0; k < 2 * sizeof(kind) / sizeof(kind[0]); k++)
+	for (w1 = 0; w1 < W_WAYS; w1++)
+	for (r1 = 0; r1 < 4; r1++)
+	for (w2 = 0; w2 < W_WAYS; w2++)
+	for (r2 = 0; r2 < 4; r2++) {
+		size_t al = kind[k / 2].align;
+		int once = kind[k / 2].n > 16 * pg;	/* these take long */
+		void *q = NULL;
+
+		conceal = k % 2;
+		if (conceal && al != 0)
+			break;		/* there is no such call */
+		if (r1 != 0 && r2 != 0 && r1 != r2)
+			continue;
+		memset(&b, 0, sizeof(b));
+		b.n = kind[k / 2].n;
+		b.conceal = conceal;
+		if (al != 0)
+			CHECK(otto_posix_memalign(&q, al, b.n) == 0);
+		else
+			q = conceal ? otto_malloc_conceal(b.n) : otto_malloc(b.n);
+		CHECK(q != NULL);
+		b.p = q;
+		what[0] = 0;
+		steps += (size_t)release_step(fd, &b, w1, r1, what,
+		    sizeof(what));
+		if (what[0] != 0) {
+			if (bad++ < 40)
+				fprintf(stderr, "%s%s%zu bytes, %s%s: %s\n",
+				    conceal ? "conceal, " : "",
+				    al ? "aligned, " : "", kind[k / 2].n,
+				    way_name[w1], r1 ? r1 == 1 ?
+				    " (closing refused)" : r1 == 2 ?
+				    " (unmapping refused)" : " (both refused)" :
+				    "", what);
+			w2 = W_WAYS;	/* the second step says no more */
+			r2 = 4;
+		} else if (b.p != NULL && !once) {
+			/* larger pages take longer: not every pair there */
+			if (pairs++ % (pg / 4096 | 1) != 0) {
+				otto_free(b.p);
+				continue;
+			}
+			steps += (size_t)release_step(fd, &b, w2, r2, what,
+			    sizeof(what));
+			if (what[0] != 0 && bad++ < 40)
+				fprintf(stderr, "%s%s%zu bytes, %s (%d), then "
+				    "%s (%d): %s\n", conceal ? "conceal, " :
+				    "", al ? "aligned, " : "", kind[k / 2].n,
+				    way_name[w1], r1, way_name[w2], r2, what);
+		} else {
+			w2 = W_WAYS;	/* there is no second step */
+			r2 = 4;
+		}
+		otto_free(b.p);
+	}
+	if (bad > 0)
+		fprintf(stderr, "%zu of %zu steps left something behind\n",
+		    bad, steps);
+	CHECK(steps > 1000);
+	CHECK(bad == 0);
+}
+
+/*
+ * OTTO FIX (#61): nor may pages of malloc(0) that can be neither opened nor
+ * unmapped keep theirs.  They are pages that were used before: the cache's.
+ */
+static int
+by_address(const void *a, const void *b)
+{
+	uintptr_t x = (uintptr_t)*(void *const *)a;
+	uintptr_t y = (uintptr_t)*(void *const *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static void
+t_malloc0_lost_memory(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 10000 * (pg / 4096), i;
+	void **p = otto_malloc(n * sizeof(*p));
+	uintptr_t page = 0;
+	size_t pages = 0, held = 0;
+	unsigned char *q;
+	void *used[300];
+
+	CHECK(p != NULL);
+	for (i = 0; i < 300; i++) {
+		CHECK((used[i] = otto_malloc(pg)) != NULL);
+		memset(used[i], 0x5a, pg);
+	}
+	for (i = 0; i < 300; i++)
+		otto_free(used[i]);
+	for (i = 0; i < n; i++)
+		CHECK((p[i] = otto_malloc(0)) != NULL);
+	otto_test_nomem(-1, 3);
+	for (i = 0; i < n; i++)
+		otto_free(p[i]);
+	/* let go of the blocks that free() holds back */
+	for (i = 0; i < 2000; i++)
+		otto_free(otto_malloc(100));
+	otto_test_nomem(-1, 0);
+	qsort(p, n, sizeof(*p), by_address);
+	for (i = 0; i < n; i++) {
+		if (((uintptr_t)p[i] & ~(uintptr_t)(pg - 1)) == page)
+			continue;		/* its neighbour's */
+		page = (uintptr_t)p[i] & ~(uintptr_t)(pg - 1);
+		if (mprotect((void *)page, pg, PROT_READ | PROT_WRITE) != 0)
+			continue;
+		pages++;
+		held += pages_held((void *)page, 1, pg, -1, 0);
+	}
+	CHECK(pages > 10);
+	if (held <= pages / 4)
+		return;		/* those that were still in use */
+	/*
+	 * The system's own way, on a page in the middle of a mapping, as those
+	 * are: NetBSD 11.1 gives such a part nothing back, but a whole one.
+	 */
+	q = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+	    -1, 0);
+	CHECK(q != MAP_FAILED);
+	memset(q, 0x5a, 3 * pg);
+	q += pg;
+	CHECK(mprotect(q, pg, PROT_NONE) == 0);
+#ifdef MADV_FREE
+	(void)madvise((void *)q, pg, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise((void *)q, pg, MADV_DONTNEED);
+#endif
+	CHECK(mprotect(q, pg, PROT_READ | PROT_WRITE) == 0);
+	if (pages_held(q, 1, pg, -1, 0) != 0)
+		skip("madvise() gives no memory back here, or does not show it");
+	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held,
+	    pages);
+	CHECK(held <= pages / 4);
+}
+
+static void *volatile stale_sink;
+
+/*
+ * OTTO FIX (#62): without canaries, realloc() took any pointer into a page of
+ * small blocks: freed long ago, it came back as live, and the next malloc()
+ * of that size returned it once more.
+ */
+static void
+t_realloc_freed_long_ago(void)
+{
+	char *near[64], *p;
+	int i;
+
+	for (i = 0; i < 64; i++)	/* keep its page in use */
+		CHECK((near[i] = otto_malloc(100)) != NULL);
+	p = near[32];
+	otto_free(p);
+	/*
+	 * No longer among those held back.  Blocks of another size, which
+	 * cannot be the same one again.
+	 */
+	for (i = 0; i < 2000; i++)
+		otto_free(otto_malloc(1000));
+	stale_sink = otto_realloc(p, 100);
+}
+
+static void
+t_realloc_chunk_interior(void)
+{
+	volatile size_t off = 16;
+	char *p = otto_malloc(100);
+
+	CHECK(p != NULL);
+	stale_sink = otto_realloc(p + off, 100);
+}
+
+static void
+t_realloc_zero_interior(void)
+{
+	volatile size_t off = 5;
+	char *p = otto_malloc(0);
+
+	CHECK(p != NULL);
+	stale_sink = otto_realloc(p + off, 0);
+}
+
+/*
+ * OTTO FIX (#63): a realloc() that left the block in place overwrote its
+ * canary without a look at it: an overflow before that went unnoticed.
+ */
+static void
+overflow_then_realloc(size_t sz, size_t newsz)
+{
+	volatile char *p = otto_malloc(sz);
+	volatile size_t at = sz;
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	otto_free(otto_realloc((void *)p, newsz));
+}
+
+static void
+t_realloc_canary_chunk(void)
+{
+	overflow_then_realloc(20, 24);
+}
+
+static void
+t_realloc_canary_same_pages(void)
+{
+	overflow_then_realloc(scaled(5000), scaled(5100));
+}
+
+static void
+t_realloc_canary_shrink(void)
+{
+	overflow_then_realloc(scaled(9000), scaled(5000));
+}
+
+/*
+ * OTTO FIX (#64): malloc_usable_size() says that all of a small block may be
+ * used, but calloc() cleared only what was asked for: the rest was junk, or
+ * what the last owner had left.
+ */
+static void
+t_calloc_usable_zero(void)
+{
+	static const size_t sizes[] = { 1, 17, 100, 700, 1025, 2000 };
+	size_t i, j, k, n, bad = 0;
+	char *p, *q;
+
+	for (k = 0; k < 2; k++)
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+	for (j = 0; j < 50; j++) {
+		p = otto_malloc(sizes[i]);
+		CHECK(p != NULL);
+		memset(p, 0x5a, otto_malloc_usable_size(p));
+		if (k == 0) {
+			otto_free(p);
+			q = otto_calloc(1, sizes[i]);
+		} else {
+			memset(p, 0, otto_malloc_usable_size(p));
+			q = otto_recallocarray(p, 1, sizes[i] + 1, 1);
+		}
+		CHECK(q != NULL);
+		for (n = 0; n < otto_malloc_usable_size(q); n++)
+			if (q[n] != 0)
+				break;
+		if (n < otto_malloc_usable_size(q))
+			bad++;
+		otto_free(q);
+	}
+	if (bad != 0)
+		fprintf(stderr, "%zu of 600 blocks are not all zero\n", bad);
+	CHECK(bad == 0);
+}
+
+/*
+ * OTTO FIX (#65): a realloc() to more than half of a large block's pages keeps
+ * them all, and recorded nothing: an overflow of up to half of the block went
+ * unnoticed, and the old size still counted as the block's.
+ */
+static void
+t_realloc_shrink_recorded(void)
+{
+	size_t was = scaled(40000), is = scaled(25000);
+	char *p = otto_malloc(was);
+
+	CHECK(p != NULL);
+	p = otto_realloc(p, is);
+	CHECK(p != NULL);
+	if (otto_malloc_usable_size(p) != is)
+		fprintf(stderr, "usable size %zu, not %zu\n",
+		    otto_malloc_usable_size(p), is);
+	CHECK(otto_malloc_usable_size(p) == is);
+	/* the block may be resized and freed as any other */
+	p = otto_recallocarray(p, is, is + 100, 1);
+	CHECK(p != NULL && otto_malloc_usable_size(p) >= is + 100);
+	p = otto_realloc(p, was);
+	CHECK(p != NULL);
+	p = otto_realloc(p, is);
+	CHECK(p != NULL);
+	otto_freezero(p, is);
+}
+
+static void
+t_realloc_shrink_overflow(void)
+{
+	volatile char *p = otto_malloc(scaled(40000));
+	volatile size_t at = scaled(25000);
+
+	CHECK(p != NULL);
+	p = otto_realloc((void *)p, at);
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	otto_free((void *)p);
+}
+
+/*
+ * OTTO FIX (#66): recallocarray() copied from a pointer into the middle of a
+ * block before it looked at it, and crashed on the guard page.
+ */
+static void
+t_recallocarray_interior_copy(void)
+{
+	volatile size_t off = scaled(4000);
+	char *p = otto_malloc(scaled(5000));
+
+	CHECK(p != NULL);
+	stale_sink = otto_recallocarray(p + off, scaled(5000), scaled(6000), 1);
+}
+
+/*
+ * OTTO FIX (#67): a block of half a page to a page lies at the end of its
+ * page, but for up to 15 bytes, which had no canary.
+ */
+static void
+t_shifted_C(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	char *p;
+
+	/* no overflow: every way to such a block, and on from it */
+	for (sz = pg / 2 + 1; sz < pg; sz += pg / 512 + 1) {
+		p = otto_malloc(sz);
+		CHECK(p != NULL);
+		memset(p, 1, sz);
+		p = otto_realloc(p, pg / 2 + 1 + (sz * 7) % (pg / 2 - 1));
+		CHECK(p != NULL);
+		p = otto_realloc(p, 3 * pg);
+		CHECK(p != NULL);
+		p = otto_realloc(p, sz);
+		CHECK(p != NULL && p[0] == 1);
+		p = otto_realloc(p, 2 * pg);
+		CHECK(p != NULL);
+		otto_free(p);
+		p = otto_calloc(1, sz);
+		CHECK(p != NULL && p[sz - 1] == 0);
+		p = otto_recallocarray(p, sz, pg - 1, 1);
+		CHECK(p != NULL);
+		otto_freezero(p, pg - 1);
+	}
+}
+
+/* ... and the canary of one that was shrunk without an overflow is good */
+static void
+t_realloc_shrink_recorded_C(void)
+{
+	char *p = otto_malloc(scaled(40000));
+
+	CHECK(p != NULL);
+	p = otto_realloc(p, scaled(25000));
+	CHECK(p != NULL);
+	p = otto_realloc(p, scaled(39000));
+	CHECK(p != NULL);
+	p = otto_realloc(p, scaled(24000));
+	CHECK(p != NULL);
+	otto_free(p);
+}
+
+/* recallocarray() that changes nothing looked at no canary either (#63) */
+static void
+overflow_then_recalloc(size_t sz)
+{
+	volatile char *p = otto_malloc(sz);
+	volatile size_t at = sz;
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	stale_sink = otto_recallocarray((void *)p, sz, sz, 1);
+}
+
+static void
+t_recalloc_same_canary(void)
+{
+	overflow_then_recalloc(20);
+}
+
+static void
+t_recalloc_same_canary_large(void)
+{
+	overflow_then_recalloc(scaled(5000));
+}
+
+static void
+t_shifted_overflow(void)
+{
+	volatile size_t at = scaled(3072) - 7;
+	volatile char *p = otto_malloc(at);
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	otto_free((void *)p);
+}
+
+static void
+t_shifted_overflow_realloc(void)
+{
+	volatile size_t at = scaled(3072) - 7;
+	volatile char *p = otto_malloc(at + 500);
+
+	CHECK(p != NULL);
+	p = otto_realloc((void *)p, at);
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	otto_free((void *)p);
+}
+
+/* shifted by 0 bytes (OTTO FIX #50) */
+static void
+t_shifted_overflow_last(void)
+{
+	volatile size_t at = (size_t)sysconf(_SC_PAGESIZE) - 3;
+	volatile char *p = otto_malloc(at);
+
+	CHECK(p != NULL);
+	p[at] ^= 1;
+	otto_free((void *)p);
 }
 
 /* A thread sees the library's errors in its own errno (obsdmalloc's #48). */
@@ -3924,8 +7997,9 @@ static const struct test tests[] = {
 	    NULL },
 	{ "realloc_page_no_canary", t_realloc_page_no_canary, OPT("C"),
 	    E_OK, NULL },
+	/* no "0x": Solaris' %p prints none */
 	{ "double_free_C",	t_double_free_canary,	OPT("C"), E_ABORT,
-	    "double free 0x" },
+	    "in free(): double free " },
 	{ "large_sizes",	t_large_sizes,		NULL,	E_OK, NULL },
 	{ "bigcache_1_slot",	t_bigcache_tiny,	OPT("<<<<<<"), E_OK, NULL },
 	{ "bigcache_2_slots",	t_bigcache_tiny,	OPT("<<<<<"), E_OK, NULL },
@@ -4117,6 +8191,57 @@ static const struct test tests[] = {
 	{ "thread_pool_range",	t_thread_pool_range,	NULL,	E_ABORT,
 	    "bad pool index" },
 	{ "table_half_full",	t_table_half_full,	NULL,	E_OK, NULL },
+	{ "release_ways",	t_release_ways,		OPT("jj"), E_OK, NULL },
+	{ "release_ways_C",	t_release_ways,		OPT("jjC"), E_OK, NULL },
+	{ "release_ways_CU",	t_release_ways,		OPT("jjCU"), E_OK, NULL },
+	{ "release_ways_CG",	t_release_ways,		OPT("jjCG"), E_OK, NULL },
+	{ "release_ways_CS",	t_release_ways,		OPT("CS"), E_OK, NULL },
+	{ "setid_env",		t_setid_env,		NULL,	E_OK, NULL },
+	{ "setid_ignores_env",	t_setid_ignores_env,	NULL,	E_OK, NULL },
+	{ "no_at_secure",	t_no_at_secure,		NULL,	E_OK, NULL },
+	{ "setid_errno",	t_setid_errno,		NULL,	E_OK, NULL },
+	{ "data_limit",		t_data_limit,		NULL,	E_OK, NULL },
+	{ "stack_cut",		t_stack_cut,		NULL,	E_OK, NULL },
+#if defined(__linux__)
+	{ "secrets_nodump",	t_secrets_nodump,	NULL,	E_OK, NULL },
+	{ "fork_nodump",	t_fork_nodump,	NULL,	E_OK, NULL },
+#endif
+	{ "table_nomem",	t_table_nomem,		NULL,	E_OK, NULL },
+	{ "chunk_info_nomem",	t_chunk_info_nomem,	NULL,	E_OK, NULL },
+	{ "malloc0_lost_memory", t_malloc0_lost_memory,	NULL,	E_OK, NULL },
+	{ "realloc_freed_long_ago", t_realloc_freed_long_ago, NULL, E_ABORT,
+	    "double free" },
+	{ "realloc_chunk_interior", t_realloc_chunk_interior, NULL, E_ABORT,
+	    "modified chunk-pointer" },
+	{ "realloc_zero_interior", t_realloc_zero_interior, NULL, E_ABORT,
+	    "modified chunk-pointer" },
+	{ "realloc_canary_chunk", t_realloc_canary_chunk, OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "realloc_canary_same_pages", t_realloc_canary_same_pages, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "realloc_canary_shrink", t_realloc_canary_shrink, OPT("CG"), E_ABORT,
+	    "canary corrupted" },
+	{ "recallocarray_same_canary", t_recalloc_same_canary, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "recallocarray_same_canary_large", t_recalloc_same_canary_large,
+	    OPT("C"), E_ABORT, "canary corrupted" },
+	{ "calloc_usable_zero",	t_calloc_usable_zero,	NULL,	E_OK, NULL },
+	{ "realloc_shrink_recorded", t_realloc_shrink_recorded, NULL, E_OK,
+	    NULL },
+	{ "realloc_shrink_recorded_C", t_realloc_shrink_recorded_C, OPT("C"),
+	    E_OK, NULL },
+	{ "realloc_shrink_overflow", t_realloc_shrink_overflow, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "recallocarray_interior_copy", t_recallocarray_interior_copy,
+	    OPT("G"), E_ABORT, "bogus pointer" },
+	{ "shifted_C",		t_shifted_C,		OPT("C"), E_OK, NULL },
+	{ "shifted_CGJ",	t_shifted_C,		OPT("CGJ"), E_OK, NULL },
+	{ "shifted_overflow",	t_shifted_overflow,	OPT("C"), E_ABORT,
+	    "canary corrupted" },
+	{ "shifted_overflow_realloc", t_shifted_overflow_realloc, OPT("C"),
+	    E_ABORT, "canary corrupted" },
+	{ "shifted_overflow_last", t_shifted_overflow_last, OPT("C"), E_ABORT,
+	    "canary corrupted" },
 	{ "malloc0_nomem",	t_malloc0_nomem,	NULL,	E_OK, NULL },
 	{ "malloc0_reopen_fails", t_malloc0_reopen_fails, NULL,	E_OK, NULL },
 	{ "close_fails",	t_close_fails,		OPT("U"), E_SEGV, NULL },
@@ -4138,6 +8263,85 @@ static const struct test tests[] = {
 	{ "fork_during_setup",	t_fork_during_setup,	NULL,	E_OK, NULL },
 	{ "fork_during_setup_libc", t_fork_during_setup_libc, NULL, E_OK, NULL },
 	{ "fork_first_choices",	t_fork_first_choices,	NULL,	E_OK, NULL },
+	{ "fork_handler_forks",	t_fork_handler_forks,	NULL,	E_OK, NULL },
+	{ "fork_in_fork_handler", t_fork_in_fork_handler, NULL,	E_OK, NULL },
+	{ "fork_signal_anywhere", t_fork_signal_anywhere, NULL,	E_OK, NULL },
+	{ "fork_signal_threads", t_fork_signal_threads, NULL,	E_OK, NULL },
+	{ "fork_signal_returns", t_fork_signal_returns, NULL,	E_OK, NULL },
+	{ "fork_handlers_signals", t_fork_handlers_signals, NULL, E_OK, NULL },
+	{ "fork_waits_for_pool", t_fork_waits_for_pool, NULL,	E_OK, NULL },
+	{ "fork_while_waiting",	t_fork_while_waiting,	NULL,	E_OK, NULL },
+	{ "fork_wait_cancelled", t_fork_wait_cancelled, NULL,	E_OK, NULL },
+	{ "fork_in_own_setup",	t_fork_in_own_setup,	NULL,	E_ABORT,
+	    "recursive call" },
+	{ "fork_as_setup_begins", t_fork_as_setup_begins, NULL,	E_ABORT,
+	    "recursive call" },
+	{ "setup_reentry",	t_setup_reentry,	NULL,	E_ABORT,
+	    "recursive call" },
+	{ "fork_in_malloc",	t_fork_in_malloc,	NULL,	E_ABORT,
+	    "recursive call" },
+	{ "fork_handler_allocates", t_fork_handler_allocates, NULL, E_ABORT,
+	    "recursive call" },
+	{ "fork_handler_first",	t_fork_handler_first,	NULL,	E_ABORT,
+	    "recursive call" },
+	{ "lock_fails",		t_lock_fails,		NULL,	E_ABORT,
+	    "cannot take a lock" },
+	{ "setup_lock_fails",	t_setup_lock_fails,	NULL,	E_ABORT,
+	    "cannot take a lock" },
+	{ "fork_lock_fails",	t_fork_lock_fails,	NULL,	E_ABORT,
+	    "cannot take a lock" },
+	{ "fork_setup_lock_fails", t_fork_setup_lock_fails, NULL, E_ABORT,
+	    "cannot take a lock" },
+	{ "fork_random_spoiled", t_fork_random_spoiled, NULL,	E_OK, NULL },
+	{ "fork_signal_late",	t_fork_signal_late,	LATE,	E_OK, NULL },
+	{ "fork_random_dropped", t_fork_random_dropped, NULL,	E_OK, NULL },
+	{ "fork_random_dropped_child", t_fork_random_dropped_child, NULL,
+	    E_OK, NULL },
+	{ "fork_faults_open",	t_fork_faults_open,	NULL,	E_OK, NULL },
+	{ "fork_in_waits_malloc", t_fork_in_waits_malloc, NULL,	E_OK, NULL },
+	{ "fork_takes_free_pools", t_fork_takes_free_pools, NULL, E_ABORT,
+	    "recursive call" },
+	{ "fork_waits_confined", t_fork_waits_confined,	NULL,	E_OK, NULL },
+	{ "fork_ctor_order",	t_fork_ctor_order,	NULL,	E_OK, NULL },
+	{ "fork_cancel_between", t_fork_cancel_between, NULL,	E_OK, NULL },
+	{ "fork_cancel_state",	t_fork_cancel_state,	NULL,	E_OK, NULL },
+	{ "fork_cancel_inner",	t_fork_cancel_inner,	NULL,	E_OK, NULL },
+	{ "fork_in_setup_wait",	t_fork_in_setup_wait,	NULL,	E_OK, NULL },
+	{ "fork_cancel_signals", t_fork_cancel_signals, NULL,	E_OK, NULL },
+	{ "fork_cancel_waiting", t_fork_cancel_waiting, NULL,	E_OK, NULL },
+	{ "fork_cancel_waiting_returns", t_fork_cancel_waiting_returns, NULL,
+	    E_OK, NULL },
+	{ "fork_cancel_waiting_restored", t_fork_cancel_waiting_restored, NULL,
+	    E_OK, NULL },
+	{ "messages",		t_messages,		NULL,	E_OK, NULL },
+	{ "exit_in_malloc",	t_exit_in_malloc,	NULL,	E_OK, NULL },
+	{ "exit_in_fork_handler", t_exit_in_fork_handler, NULL,	E_OK, NULL },
+	{ "exit_pool_held",	t_exit_pool_held,	NULL,	E_OK, NULL },
+	{ "exit_beside_fork",	t_exit_beside_fork,	NULL,	E_OK, NULL },
+	{ "exit_ends_beside_fork", t_exit_ends_beside_fork, NULL, E_OK, NULL },
+	{ "fork_in_exit",	t_fork_in_exit,		NULL,	E_OK, NULL },
+#if defined(__linux__)
+	{ "exit_confined",	t_exit_confined,	NULL,	E_OK, NULL },
+#endif
+	{ "abort_no_signals",	t_abort_no_signals,	NULL,	E_OK, NULL },
+	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
+	{ "error_long_name",	t_error_long_name,	NULL,	E_OK, NULL },
+	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
+	{ "error_without_abort", t_error_without_abort,	NULL,	E_OK, NULL },
+	{ "random_error_ends",	t_random_error_ends,	NULL,	E_OK, NULL },
+#ifdef HAVE_RAW_FORK
+	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
+	    E_OK, NULL },
+#endif
+#ifdef CLONE_NEWPID
+	{ "error_ends_pid1",	t_error_ends_pid1,	NULL,	E_OK, NULL },
+	{ "old_abort_ends_pid1", t_old_abort_ends_pid1, NULL, E_OK, NULL },
+#endif
+	{ "fork_random_reentry", t_fork_random_reentry, NULL,	E_OK, NULL },
+	{ "fork_random_inside",	t_fork_random_inside,	NULL,	E_OK, NULL },
+	{ "late_handlers_random", t_late_handlers_random, NULL,	E_OK, NULL },
+	{ "ctor_draws",		t_ctor_draws,	COUNT_DRAWS,	E_OK, NULL },
+	{ "ctor_draws_not_ready", t_ctor_draws_not_ready, NOT_READY, E_OK, NULL },
 	{ "thread_pools",	t_thread_pools,		NULL,	E_OK, NULL },
 	{ "thread_pools_differ", t_thread_pools_differ, NULL,	E_OK, NULL },
 	{ "fork_thread_pools",	t_fork_thread_pools,	NULL,	E_OK, NULL },
@@ -4183,47 +8387,59 @@ run_one(const char *self, const struct test *t)
 	 * stuck on the dynamic linker's lock with every signal blocked, so
 	 * its alarm() never fired, hung make test for 71 minutes).  So once
 	 * the test has ended, or the deadline has passed (its own alarm() did
-	 * not end it), the whole group is killed.
+	 * not end it), the whole group is killed.  Not even that ends a process whose
+	 * system call crashed in the kernel: half a minute later the next test
+	 * goes on without it.
 	 */
 	{
 		struct pollfd pf;
-		time_t start = time(NULL);
-		int reaped = 0, killed = 0;
+		time_t start = time(NULL), killed_at = 0;
+		long limit = 30 + TIMEOUT_SECS;
+		int reaped = 0, killed = 0, eof = 0;
 		char junk[512];
 
 		pf.fd = pfd[0];
 		pf.events = POLLIN;
-		for (;;) {
-			if (poll(&pf, 1, 1000) > 0) {
+		while (!eof || !reaped) {
+			if (eof)
+				usleep(10000);
+			else if (poll(&pf, 1, 1000) > 0) {
 				if (len < sizeof(out) - 1)
 					n = read(pfd[0], out + len,
 					    sizeof(out) - 1 - len);
 				else
 					n = read(pfd[0], junk, sizeof(junk));
 				if (n <= 0)
-					break;		/* EOF */
-				if (len < sizeof(out) - 1)
+					eof = 1;
+				else if (len < sizeof(out) - 1)
 					len += (size_t)n;
 			}
 			if (!reaped && waitpid(pid, &status, WNOHANG) == pid)
 				reaped = 1;
-			if (!killed && (reaped ||
-			    time(NULL) - start > 30 + TIMEOUT_SECS)) {
+			if (!killed && (reaped || time(NULL) - start > limit)) {
 				killed = 1;
+				killed_at = time(NULL);
 				if (kill(-pid, SIGKILL) == 0 && reaped)
 					printf("%-24s note: killed processes "
 					    "it left behind\n", t->name);
 			}
+			if (killed && time(NULL) - killed_at > 30) {
+				printf("%-24s note: SIGKILL did not end all of it: "
+				    "see the kernel's messages\n", t->name);
+				if (!reaped)
+					status = SIGKILL;
+				break;
+			}
 		}
-		if (!reaped)
-			waitpid(pid, &status, 0);
 	}
 	out[len] = '\0';
 	close(pfd[0]);
 
-	if (t->expect == E_OK && WIFEXITED(status) &&
-	    WEXITSTATUS(status) == SKIP_STATUS) {
-		printf("%-24s skipped (%s)\n", t->name, out);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == SKIP_STATUS) {
+		char *why = strrchr(out, '\n');	/* skip()'s line */
+
+		printf("%-24s skipped (%s)\n", t->name,
+		    why != NULL ? why + 1 : out);
 		return 1;
 	}
 	switch (t->expect) {
@@ -4251,6 +8467,39 @@ run_one(const char *self, const struct test *t)
 	return ok;
 }
 
+/*
+ * For setid_env: start this program again with OTTO_MALLOC_OPTIONS in its
+ * environment twice, which then prints them.
+ */
+static int
+print_env_twice(char *argv[])
+{
+	extern char **environ;
+	static const char name[] = "OTTO_MALLOC_OPTIONS=";
+	static char *env[4096];
+	int i, n = 0, twice = 0;
+
+	for (i = 0; environ[i] != NULL; i++) {
+		if (n == sizeof(env) / sizeof(env[0]) - 2)
+			return 3;	/* no room: never start this for ever */
+		env[n] = environ[i];
+		if (strncmp(environ[i], name, sizeof(name) - 1) == 0 &&
+		    twice++ == 0)	/* it may be empty by now */
+			env[n] = (char *)"OTTO_MALLOC_OPTIONS=cfgujm";
+		n++;
+	}
+	if (twice == 1) {
+		env[n++] = (char *)"OTTO_MALLOC_OPTIONS=second";
+		env[n] = NULL;
+		execve(argv[0], argv, env);
+		return 3;
+	}
+	for (i = 0; environ[i] != NULL; i++)
+		if (strncmp(environ[i], name, sizeof(name) - 1) == 0)
+			puts(environ[i]);
+	return 0;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4262,6 +8511,14 @@ main(int argc, char *argv[])
 		note_pool(&j);
 		return write(STDOUT_FILENO, &j, sizeof(j)) != sizeof(j);
 	}
+	if (argc == 2 && strcmp(argv[1], PRINT_ENV) == 0)
+		return print_env_twice(argv);
+	if (argc == 2 && strcmp(argv[1], TRY_X) == 0) {
+		volatile size_t most = SIZE_MAX / 2;
+
+		no_core();
+		return otto_malloc(most) != NULL;
+	}
 	if (argc == 2 && strcmp(argv[1], "-l") == 0) {
 		for (i = 0; i < NTESTS; i++)
 			printf("%s\n", tests[i].name);
@@ -4271,8 +8528,8 @@ main(int argc, char *argv[])
 		for (i = 0; i < NTESTS; i++)
 			if (strcmp(argv[1], tests[i].name) == 0) {
 				/* core dumps from expected aborts are noise */
-				if (strcmp(argv[1], "conceal_nodump") != 0)
-					no_core();	/* it reads /proc/self */
+				if (strstr(argv[1], "_nodump") == NULL)
+					no_core();	/* these read /proc/self */
 				alarm(TIMEOUT_SECS);
 				tests[i].fn();
 				return 0;
@@ -4281,6 +8538,8 @@ main(int argc, char *argv[])
 		return 2;
 	}
 
+	/* each result at once, in a log too: a hang shows its test */
+	(void)setvbuf(stdout, NULL, _IOLBF, 0);
 	unsetenv("OTTO_MALLOC_OPTIONS");
 	unsetenv("MALLOC_OPTIONS");
 	/* -t name ...: only these, still checked against the table */

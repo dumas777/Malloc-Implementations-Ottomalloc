@@ -26,6 +26,8 @@ You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or
 
 The library is compiled for one page size, and that page size must equal the running kernel's. aarch64 kernels use 4 KiB, 16 KiB (for example Raspberry Pi 5 and Apple hardware) or 64 KiB pages. The Makefile detects the build machine's page size. When cross-compiling, pass it: `make OTTO_PAGE_SHIFT=14` (16 KiB). A mismatched build refuses to start.
 
+`libottomalloc.so` stays loaded after `dlclose()`: it is linked with `-Wl,-z,nodelete` where the linker has that flag, because unloading it while another thread is inside `fork()` is not safe. If you link `libottomalloc.a` into a plugin of your own that programs load and unload, link the plugin with that flag too.
+
 ## Options
 
 The option letters are OpenBSD's ([malloc(3)](https://man.openbsd.org/malloc.3)). These are all of them; each letter's lowercase form turns it off again (`j` lowers the junk level by one, and `s` undoes all of `S`). The letters are applied in order, so a later one wins.
@@ -51,7 +53,7 @@ One letter is ottomalloc's own, not OpenBSD's:
 
 They are read in this order, later ones adding to earlier ones:
 1. the first line of `/etc/ottomalloc.conf` (OpenBSD: the `vm.malloc_conf` sysctl),
-2. `OTTO_MALLOC_OPTIONS`, which is ignored in set-user-ID and set-group-ID programs (`MALLOC_OPTIONS` is left to the system allocator),
+2. `OTTO_MALLOC_OPTIONS`, which is ignored in set-user-ID and set-group-ID programs (`MALLOC_OPTIONS` is left to the system allocator). Such a program also empties it, so that the programs it runs do not see it,
 3. `const char *const otto_malloc_options = "...";` defined in the program.
 
 Every detected error is fatal: the library prints a diagnostic and calls `abort()`.
@@ -78,7 +80,7 @@ Written OpenBSD's way (`vm.malloc_conf=CGJ`), the letters after `=` still take e
 
 The file is used only if it is a regular file, owned by root (or by the program's own effective user), and not writable by group or others. Otherwise it is ignored, because anyone who could write it could weaken every program, set-user-ID ones included, and every program says so on stderr. The same happens in a container or sandbox whose user namespace does not map root: the file seems to belong to "nobody" there. A line of more than 64 letters is cut after the 64th, with a warning.
 
-Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/ottomalloc.conf (error N); its options are not in effect` and runs without them. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/ottomalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
+Every program must be able to read the file. One that cannot (because of its mode, or because SELinux or another security module denies it, as for confined domains such as `container_t` on Fedora) prints `cannot read /etc/ottomalloc.conf (error N); its options are not in effect` and runs without them. A set-user-ID or set-group-ID program that cannot read it uses `S` instead, so that nobody can turn protections off for it with a limit on open files. Keep the file's default SELinux label (`etc_t`, which `restorecon /etc/ottomalloc.conf` restores), and check any confined service you rely on. A missing file prints nothing.
 
 ## Acknowledgements
 

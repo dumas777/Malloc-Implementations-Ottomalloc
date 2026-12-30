@@ -43,6 +43,9 @@ static const char LOOP[] = "(a symbolic link to itself)";
 #define WARNING	"its options are not in effect"
 #define CUT	"only its first 64 options are in effect"
 static int expect_cut;		/* the next file's line is too long */
+/* the child acts as in a set-ID program ("1"), or as where the system cannot
+ * tell ("-1") */
+static const char *child_setid;
 
 /*
  * A child still running after this long is stuck at startup.  The parent
@@ -119,6 +122,8 @@ check_perm(const char *name, const char *conf, int expect_abort,
 		dup2(fds[1], STDERR_FILENO);
 		if (child_env != NULL)
 			setenv("OTTO_MALLOC_OPTIONS", child_env, 1);
+		if (child_setid != NULL)
+			setenv("OTTO_TEST_SETID", child_setid, 1);
 		execl(self, self, mode, (char *)NULL);
 		_exit(127);
 	}
@@ -205,6 +210,15 @@ main(int argc, char *argv[])
 		(void)otto_malloc(SIZE_MAX / 2);
 		return 0;		/* returned NULL: no 'X' */
 	}
+	if (argc == 2 && strcmp(argv[1], "canary") == 0) {
+		volatile size_t sz = 20;
+		volatile char *p = otto_malloc(sz);
+
+		no_core();
+		p[sz] ^= 1;		/* noticed with C, and so with S */
+		otto_free((void *)p);
+		return 0;
+	}
 	self = argv[0];
 	unsetenv("OTTO_MALLOC_OPTIONS");
 	check("conf_missing", NULL, 0);
@@ -243,6 +257,22 @@ main(int argc, char *argv[])
 	 */
 	check_perm("conf_unreadable_warns", "X\n", 0, "child", PERM_NONE);
 	check_perm("conf_loop_warns", LOOP, 0, "child", 0);
+	/*
+	 * OTTO FIX (#55): who starts a set-ID program can keep it from reading
+	 * the file; it then uses S.  Not where the file is only missing, or
+	 * readable, nor in another program.
+	 */
+	check_perm("conf_unreadable_plain", LOOP, 0, "canary", 0);
+	child_setid = "1";
+	check_perm("conf_setid_uses_S", LOOP, 1, "canary", 0);
+	check_mode("conf_setid_missing", NULL, 0, "canary");
+	check_mode("conf_setid_readable", "j\n", 0, "canary");
+	check_mode("conf_setid_C", "C\n", 1, "canary");
+	/* where the system cannot tell, any program may be one */
+	child_setid = "-1";
+	check_perm("conf_unknown_setid_uses_S", LOOP, 1, "canary", 0);
+	check_mode("conf_unknown_setid_missing", NULL, 0, "canary");
+	child_setid = NULL;
 	/* nothing at load time: the file appears before the first malloc */
 	check_mode("conf_read_at_first_use", NULL, 1, "child-late");
 	/*

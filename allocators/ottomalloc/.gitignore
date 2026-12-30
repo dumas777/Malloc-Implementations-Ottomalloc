@@ -5,9 +5,11 @@
 /tests/ottotest
 /tests/opts_global
 /tests/conf_test
+/tests/own_names
 /tests/pagesize_test
 /tests/suid
 /tests/suid_check
+/tests/fork_handler_control
 /tests/ottotest.conf
 /tests/fuzz_ops
 /tests/fuzz_ops_plain
@@ -23,6 +25,7 @@
 fuzz-*.log
 crash-*
 /tests/dlclose_test
+/tests/dlopen_fork_test
 /tests/entry_marks
 /tests/static_test
 /otto_probe_static.out
@@ -32,6 +35,7 @@ crash-*
 /otto_ldprobe.out
 /otto_entprobe.out
 otto_hurdprobe.out
+otto_sendprobe.out
 /otto_exports.map
 /otto_ldprobe.map
 /otto_exports.sym
