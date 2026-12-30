@@ -6,6 +6,8 @@
  *		handlers of pthread_atfork() run
  *   returns	the same, and the child made there does not end, but returns
  *		from the handler into the outer fork()
+ *   late	fork() in the handler of a signal that comes at any time while
+ *		fork() works, not only while the handlers run
  *   threads	the same as "signal" in a program with a second thread
  *   handler	fork() in such a handler itself
  *   pairs	the same; does the inner fork() run a "parent" handler without
@@ -23,12 +25,13 @@
  * in a program with more than one thread (1.2.6).  Solaris 11.4 refuses the
  * third with EDEADLK, holds signals back until the handlers have run, runs no
  * handlers for a fork() in a signal handler, and hangs in the last case.
- * On GNU/Hurd a child hangs that returns ("returns"; glibc 2.44, 2026-12-30).
+ * On GNU/Hurd a child hangs that returns ("returns"), and so does a program
+ * with a signal at the wrong moment ("late"; glibc 2.44, 2026-12-30).
  * Where the inner fork() hangs or is refused, the test is skipped, and says
  * so; where the C library is fixed, it is strict again by itself.
  *
- * This says nothing about a signal that comes while no handler runs: before the
- * first, between two of them, or while fork() itself is at work.  With several
+ * But for "late", this says nothing about a signal that comes while no handler
+ * runs: before the first, between two of them, or while fork() itself is at work.  With several
  * threads, glibc's then holds locks of its own, and the inner one hangs (2.41).
  *
  * Exits 0 when the inner fork() came back, 3 when it was refused, 4 for "pairs"
@@ -40,6 +43,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -47,14 +51,27 @@
 static volatile sig_atomic_t todo, inner, refused;
 static int in_handler, prepares, unpaired, returns, in_child;
 
-/* As waitpid(), but says so by SIGALRM, and leaves nothing behind, if it hangs. */
+static time_t
+seconds(void)
+{
+	struct timespec now;
+
+	(void)clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec;
+}
+
+/*
+ * As waitpid(), but says so by SIGALRM, and leaves nothing behind, if that
+ * takes longer.
+ */
 static void
-wait_for(pid_t pid)
+wait_for(pid_t pid, int longest)
 {
 	struct timespec ms10 = { 0, 10000000 };
-	int i, status;
+	time_t start = seconds();
+	int status;
 
-	for (i = 0; i < 300; i++) {
+	while (seconds() - start <= longest) {
 		if (waitpid(pid, &status, WNOHANG) == pid)
 			return;
 		(void)nanosleep(&ms10, NULL);
@@ -81,7 +98,7 @@ forks(int sig)
 	if (pid == 0)
 		_exit(0);
 	if (pid > 0 && returns) {
-		wait_for(pid);
+		wait_for(pid, 5);
 		inner++;
 		errno = saved;
 		return;
@@ -179,6 +196,49 @@ other_question(const char *how)
 	exit(0);
 }
 
+/* "late": for 5 seconds, a timer that goes off 1 to 200 us after fork() began */
+static int timer_us;
+
+static void
+sets_timer(void)
+{
+	struct itimerval it;
+
+	memset(&it, 0, sizeof(it));
+	it.it_value.tv_usec = timer_us;
+	(void)setitimer(ITIMER_REAL, &it, NULL);
+	timer_us = 0;			/* not in the inner fork() */
+}
+
+static int
+signals_at_any_time(void)
+{
+	struct sigaction sa;
+	time_t start = seconds();
+	int i, status;
+	pid_t pid;
+
+	pid = fork();
+	if (pid > 0) {
+		wait_for(pid, 12);
+		return 0;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = forks;
+	if (pid < 0 || sigaction(SIGALRM, &sa, NULL) != 0 ||
+	    pthread_atfork(sets_timer, NULL, NULL) != 0)
+		_exit(2);
+	for (i = 0; i < 600 && seconds() - start < 5; i++) {
+		timer_us = i % 200 + 1;
+		pid = fork();
+		if (pid == 0)
+			_exit(0);
+		sets_timer();
+		(void)waitpid(pid, &status, 0);
+	}
+	_exit(0);
+}
+
 static void *
 waits(void *arg)
 {
@@ -199,6 +259,8 @@ main(int argc, char *argv[])
 	if (strcmp(how, "held") == 0 || strcmp(how, "alone") == 0 ||
 	    strcmp(how, "exit") == 0)
 		return other_question(how);
+	if (strcmp(how, "late") == 0)
+		return signals_at_any_time();
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = forks;
 	if (sigaction(SIGUSR1, &sa, NULL) != 0 ||

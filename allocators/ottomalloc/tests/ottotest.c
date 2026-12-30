@@ -4655,7 +4655,8 @@ forks_with_late_signals(void)
  * What fork() itself does then, without the library: asks
  * fork_handler_control, which is next to this program or in tests/.  how:
  * "signal" (a signal handler forks), "returns" (and its child returns into the
- * outer fork()), "threads" (the same as "signal" with a second thread),
+ * outer fork()), "late" (the signal comes at any time while fork() works),
+ * "threads" (the same as "signal" with a second thread),
  * "handler" (a fork handler forks), "pairs" (the same: does the inner fork()
  * run a "parent" handler without its "prepare"?), "held" (are signals held back
  * while the handlers run?), "alone" (does a fork() in a signal handler run the
@@ -4787,7 +4788,7 @@ t_fork_signal_returns(void)
 static void
 t_fork_signal_late(void)
 {
-	may_hang(forks_with_late_signals, "signal");
+	may_hang(forks_with_late_signals, "late");
 }
 
 /*
