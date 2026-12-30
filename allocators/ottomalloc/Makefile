@@ -229,7 +229,8 @@ tests/ottomalloc_hooks.o: $(SRCS)
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
 
 tests/ottotest: tests/ottotest.c tests/no_core.h tests/raw_fork.h tests/ottomalloc_hooks.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) $(SIGWAIT_CFLAGS) -Wall -o $@ \
+	    tests/ottotest.c \
 	    tests/ottomalloc_hooks.o \
 	    $(A4_ARCHIVE) -lpthread $(HARDEN_LINK)
 
@@ -267,7 +268,8 @@ tests/ottomalloc_pattern.o: $(SRCS)
 
 tests/ottotest_pattern: tests/ottotest.c tests/no_core.h tests/raw_fork.h \
 	    tests/ottomalloc_pattern.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) $(SIGWAIT_CFLAGS) -Wall -o $@ \
+	    tests/ottotest.c \
 	    tests/ottomalloc_pattern.o \
 	    $(LIBS)
 
@@ -282,7 +284,8 @@ tests/ottomalloc_hintonly.o: $(SRCS)
 
 tests/ottotest_hintonly: tests/ottotest.c tests/no_core.h tests/raw_fork.h \
 	    tests/ottomalloc_hintonly.o
-	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) -Wall -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
+	$(CC) $(CFLAGS) $(A4_CFLAGS) $(SEND_CFLAGS) $(SIGWAIT_CFLAGS) -Wall \
+	    -DOTTO_TEST_HINT_ONLY -o $@ tests/ottotest.c \
 	    tests/ottomalloc_hintonly.o $(LIBS)
 
 # asked by ottotest when a fork() inside fork() hangs

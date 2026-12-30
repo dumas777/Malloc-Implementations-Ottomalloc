@@ -41,8 +41,10 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <errno.h>
-#if defined(__linux__)
-#include <sys/syscall.h>	/* SYS_mseal */
+#if defined(__has_include)	/* every system's: a program's own poll() */
+#if __has_include(<sys/syscall.h>)
+#include <sys/syscall.h>	/* SYS_mseal, SYS_poll */
+#endif
 #endif
 #ifdef OTTO_TEST_OLD_HEADERS	/* a test build: as with older ones */
 #undef SYS_mseal
@@ -744,7 +746,9 @@ otto_dprintf(int fd, const char *fmt, ...)
  * (all != 0).  otto_test_no_abort(1): the C library's abort() is not reached,
  * _exit(9) instead; (2): it is a trap that comes again when a handler returns,
  * as in glibc before 2.41.  otto_test_refuse_mask(): this thread's next
- * pthread_sigmask() fails.
+ * pthread_sigmask() fails.  otto_test_refuse_action(): no change of what a
+ * signal does works any more.  otto_test_on_sigpending(f): f runs before each
+ * sigpending().
  */
 void	otto_test_on_sleep(void (*)(void));
 void	otto_test_refuse_signals(int, int);
@@ -752,6 +756,8 @@ void	otto_test_no_abort(int);
 void	otto_test_refuse_mask(void);
 void	otto_test_slow_raise(void);
 void	otto_test_no_sigtimedwait(void);
+void	otto_test_refuse_action(void);
+void	otto_test_on_sigpending(void (*)(void));
 
 static _Thread_local void (*otto_sleep_does)(void);
 static int otto_signals_refused, otto_kill_refused;
@@ -830,8 +836,45 @@ otto_test_kill(pid_t pid, int sig)
 	errno = EPERM;
 	return -1;
 }
+
+static int otto_action_refused;
+static void (*otto_sigpending_does)(void);
+
+void
+otto_test_refuse_action(void)
+{
+	otto_action_refused = 1;
+}
+
+void
+otto_test_on_sigpending(void (*f)(void))
+{
+	otto_sigpending_does = f;
+}
+
+static int
+otto_test_sigaction(int sig, const struct sigaction *act,
+    struct sigaction *was)
+{
+	if (act == NULL || !otto_action_refused)
+		return sigaction(sig, act, was);
+	errno = EPERM;
+	return -1;
+}
+
+static int
+otto_test_sigpending(sigset_t *set)
+{
+	if (otto_sigpending_does != NULL)
+		otto_sigpending_does();
+	return sigpending(set);
+}
 #undef nanosleep
 #undef kill
+#undef sigaction
+#undef sigpending
+#define sigaction(sig, act, was)	otto_test_sigaction(sig, act, was)
+#define sigpending(set)		otto_test_sigpending(set)
 #undef pthread_sigmask
 #define pthread_sigmask(h, s, o)	otto_test_sigmask(h, s, o)
 #define nanosleep(t, left)	otto_test_nanosleep(t, left)
@@ -919,32 +962,36 @@ otto_send_now(int fd, const char *msg, size_t len)
  * write()'s SIGPIPE is for the whole process on NetBSD, and ended the program in
  * another thread.  POLLERR without POLLOUT may also be a full socket with
  * something in its error queue: a write() would wait.
+ *
+ * Returns 1 if signals may have arrived meanwhile: it waited, or the write()
+ * failed (SIGPIPE).
  */
-static void
+static int
 otto_error_message(const char *msg, size_t len)
 {
 	struct pollfd p = { STDERR_FILENO, POLLOUT, 0 };
 	int i, r;
 
-	for (i = 0; i < 10; i++) {	/* a signal may end a step early */
-		r = otto_poll(&p, 10);
+	for (i = 0; i <= 10; i++) {	/* a signal may end a step early */
+		r = otto_poll(&p, i == 0 ? 0 : 10);
 		if (r > 0 && (p.revents & POLLHUP) != 0)
-			return;
+			return i > 0;
 #ifdef OTTO_HAVE_SEND
 		/* a socket in part full: Linux says so from a quarter on */
 		if (r == 0 || (r > 0 &&
 		    (p.revents & (POLLOUT | POLLNVAL)) == 0)) {
 			if (otto_send_now(STDERR_FILENO, msg, len) > 0)
-				return;
+				return i > 0;
 			if (r > 0 && errno != ENOTSOCK)
-				return;
+				return 1;
 		}
 #endif
-		if (r > 0 || (r == -1 && errno != EINTR)) {
-			(void)!write(STDERR_FILENO, msg, len);
-			return;		/* poll() may not be able to say */
-		}
+		/* poll() may not be able to say */
+		if (r > 0 || (r == -1 && errno != EINTR))
+			return write(STDERR_FILENO, msg, len) == -1 ||
+			    i > 0;
 	}
+	return 1;
 }
 
 /*
@@ -990,7 +1037,8 @@ otto_raise(int sig)
  * But it does if this is the last SIGABRT, with the default action (last != 0),
  * and it was sent: the program is ending then, as soon as the thread that the
  * system chose gets to run.  SIGKILL came first, and there was no core file, as
- * if somebody had killed the program.
+ * if somebody had killed the program.  Not where that signal cannot end it: the
+ * default action was refused, too, or this is process 1 of a container.
  */
 static void
 otto_send_abort(const sigset_t *after, int last)
@@ -1016,6 +1064,10 @@ otto_send_abort(const sigset_t *after, int last)
  * with two flaws: Linux does not start an interval timer again whose signal was
  * thrown away like that, and a child that another thread makes in that moment
  * goes on ignoring it.  128: no system has more signals.
+ *
+ * SIGABRT is among them if somebody else sent it: the program's handler would
+ * run for that one, and again for the library's.  It is never ignored: another
+ * thread may be in abort().
  */
 static void
 otto_forget_signals(void)
@@ -1031,7 +1083,7 @@ otto_forget_signals(void)
 	for (i = 0; i < 10000; i++) {
 		(void)sigemptyset(&waiting);
 		(void)sigpending(&waiting);
-		(void)sigdelset(&waiting, SIGABRT);
+		(void)sigaddset(&waiting, SIGABRT);	/* Solaris: not empty */
 #if defined(OTTO_TEST_HOOKS)
 		if (otto_sigtimedwait_fails)
 			break;
@@ -1094,7 +1146,7 @@ otto_abort(const char *msg, size_t len)
 {
 	struct sigaction dfl;
 	sigset_t set, old;
-	int blocked, again = otto_ending;
+	int blocked, last, late = 0, again = otto_ending;
 	size_t i;
 
 	if (!otto_threads_ready()) {	/* poll(2) is a cancellation point */
@@ -1112,23 +1164,26 @@ otto_abort(const char *msg, size_t len)
 	(void)sigemptyset(&old);
 	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	if (len != 0)
-		otto_error_message(msg, len);
+		late = otto_error_message(msg, len);
 	/*
 	 * The program's own handler comes first, but only once: one that ran
 	 * into an error itself is back here.  The program's other signals are
-	 * open again while it runs.
+	 * open again while it runs.  Those that waited are forgotten, but only
+	 * if there was time for any: a sandbox may end this thread, and not the
+	 * others, for a system call that it does not expect.
 	 */
 	if (!again && otto_handler_may_run(&old)) {
-		otto_forget_signals();
+		if (late)
+			otto_forget_signals();
 		otto_send_abort(blocked ? &old : NULL, 0);
 	}
 	/* no handler, or it returned: now nothing but SIGABRT gets through */
 	memset(&dfl, 0, sizeof(dfl));
 	dfl.sa_handler = SIG_DFL;
 	(void)sigemptyset(&dfl.sa_mask);
-	(void)sigaction(SIGABRT, &dfl, NULL);
+	last = sigaction(SIGABRT, &dfl, NULL) == 0 && getpid() != 1;
 	(void)sigdelset(&set, SIGABRT);
-	otto_send_abort(&set, 1);
+	otto_send_abort(&set, last);
 	/*
 	 * Solaris' libc holds signals back while fork handlers run, and once
 	 * it did so for one that the program catches, blocks all others.

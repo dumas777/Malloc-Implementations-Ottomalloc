@@ -91,6 +91,8 @@ void	otto_test_no_abort(int);
 void	otto_test_refuse_mask(void);	/* one pthread_sigmask() fails */
 void	otto_test_slow_raise(void);	/* 100 ms before each */
 void	otto_test_no_sigtimedwait(void);
+void	otto_test_refuse_action(void);
+void	otto_test_on_sigpending(void (*)(void));
 /*
  * Random bytes, as malloc.c gets them; f runs once, as a signal handler may,
  * while this thread takes some that the kernel gave (fork children only); and
@@ -6299,12 +6301,28 @@ others_go_on(void)
 	(void)!write(STDERR_FILENO, "waiting\n", 8);
 }
 
+/* not with signal(): on Solaris that is for one signal only */
+static void
+on_every(int sig, void (*handler)(int))
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handler;
+	sigemptyset(&sa.sa_mask);
+	CHECK(sigaction(sig, &sa, NULL) == 0);
+}
+
+static int action_refused;	/* what SIGABRT does stays as it is */
+
 static void
 frees_twice(void)
 {
 	char *volatile p = otto_malloc(100);
 
-	CHECK(signal(SIGABRT, returns_from_signal) != SIG_ERR);
+	on_every(SIGABRT, returns_from_signal);
+	if (action_refused)
+		otto_test_refuse_action();
 	otto_test_on_sleep(others_go_on);
 	otto_test_refuse_signals(thread_error, all_refused);
 	otto_free(p);
@@ -6317,16 +6335,18 @@ t_abort_no_signals(void)
 	char out[512];
 	int i, status;
 
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		if (i == 3)	/* the same if the program catches SIGABRT */
 			signal(SIGABRT, returns_from_signal);
+		action_refused = i == 6;
 		/* any signal; any, but as on Darwin; only those to threads */
 		thread_error = i % 3 == 1 ? ESRCH : EPERM;
-		all_refused = i % 3 != 2;
+		all_refused = i % 3 != 2 && !action_refused;
 		status = last_words(frees_twice, out, sizeof(out));
 		fprintf(stderr, "%d: it ended with status 0x%x and said: %s\n",
 		    i, (unsigned)status, out);
-		CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+		CHECK(WIFSIGNALED(status) && WTERMSIG(status) ==
+		    (action_refused ? SIGKILL : SIGABRT));
 		CHECK(strstr(out, "double free") != NULL);
 		CHECK(strstr(out, "waiting") == NULL);
 	}
@@ -6343,7 +6363,8 @@ t_abort_no_signals(void)
 enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, OWN_ABORT,
 	OWN_CRASH, OWN_CRASH_NO_MASK, FULL_PIPE, FULL_STDERR,
 	FULL_STDERR_SIGNALS, FULL_STDERR_NO_MASK, FULL_STDERR_HEARTBEAT,
-	FULL_SOCKET, FULL_STDERR_JUMPS, FULL_STDERR_JUMPS_BLOCKED,
+	FULL_STDERR_ABORTED, FULL_SOCKET, FULL_STDERR_JUMPS,
+	FULL_STDERR_JUMPS_BLOCKED,
 	FULL_STDERR_JUMPS_IGNORED, FULL_STDERR_JUMPS_CAUGHT,
 	FULL_STDERR_JUMPS_FULL_MASK, READER_GONE, READER_GONE_JUMPS,
 	READER_GONE_THREADS, STREAM_LOCKED, IN_FORK, IN_FORK_CAUGHT,
@@ -6363,6 +6384,8 @@ static const char *const error_in_name[] = { "a plain program",
 	"may not block",
 	"one whose stderr is a full pipe, whose handler for SIGABRT hangs, and "
 	"whose timer ends it then",
+	"one that catches SIGABRT, whose stderr is a full pipe, and somebody "
+	"sends it SIGABRT meanwhile",
 	"one whose stderr is a full socket",
 	"one whose stderr is a full pipe, and a signal handler jumps out",
 	"one that blocks SIGABRT, whose stderr is a full pipe, and a signal "
@@ -6542,6 +6565,35 @@ interrupts(void *arg)
 	return arg;
 }
 
+/* as a service manager does when a program has not answered for too long */
+static void *
+aborts_process(void *arg)
+{
+	while (!erring)
+		usleep(1000);
+	usleep(30000);
+	(void)kill(getpid(), SIGABRT);
+	for (;;)
+		pause();
+	return arg;
+}
+
+/* can this system take a signal that waits, and forget it? */
+static int
+takes_signals(void)
+{
+#ifdef OTTO_HAVE_SIGTIMEDWAIT
+	struct timespec none = { 0, 0 };
+	sigset_t set;
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);	/* Solaris refuses an empty set */
+	return sigtimedwait(&set, NULL, &none) == -1 && errno == EAGAIN;
+#else
+	return 0;
+#endif
+}
+
 static void *
 locks_stream(void *arg)
 {
@@ -6600,8 +6652,8 @@ error_in(enum error_in where)
 	CHECK(dup2(open("/dev/null", O_WRONLY), STDERR_FILENO) ==
 	    STDERR_FILENO);
 	if (where == CAUGHT || where == IN_FORK_CAUGHT ||
-	    where == FULL_STDERR_JUMPS_CAUGHT)
-		signal(SIGABRT, notes_abort);
+	    where == FULL_STDERR_ABORTED || where == FULL_STDERR_JUMPS_CAUGHT)
+		on_every(SIGABRT, notes_abort);
 	if (where == IGNORED || where == FULL_STDERR_JUMPS_IGNORED)
 		signal(SIGABRT, SIG_IGN);
 	if (where == HANDLER_FAILS) {
@@ -6650,7 +6702,8 @@ error_in(enum error_in where)
 		CHECK(dup2(full_socket(), STDERR_FILENO) == STDERR_FILENO);
 	if (where == FULL_PIPE || where == FULL_STDERR ||
 	    where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK ||
-	    where == FULL_STDERR_HEARTBEAT || JUMPS(where)) {
+	    where == FULL_STDERR_HEARTBEAT || where == FULL_STDERR_ABORTED ||
+	    JUMPS(where)) {
 		CHECK(pipe(fds) == 0);
 		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
 		while (write(fds[1], block, sizeof(block)) > 0)
@@ -6695,6 +6748,15 @@ error_in(enum error_in where)
 				every.it_interval.tv_usec = 0;
 			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
 		}
+		if (where == FULL_STDERR_ABORTED) {
+			/* the signal waits for the thread with the error */
+			sigemptyset(&set);
+			sigaddset(&set, SIGABRT);
+			CHECK(pthread_sigmask(SIG_BLOCK, &set, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, aborts_process, NULL) ==
+			    0);
+			CHECK(pthread_sigmask(SIG_UNBLOCK, &set, NULL) == 0);
+		}
 		if (where == FULL_STDERR_HEARTBEAT) {
 			memset(&sa, 0, sizeof(sa));
 			sa.sa_handler = heartbeat;
@@ -6710,11 +6772,13 @@ error_in(enum error_in where)
 	_exit(3);
 }
 
+static int no_sigtimedwait;		/* otto_test_no_sigtimedwait() */
+
 /* no_abort: the C library's abort() is not needed for it, either */
 static void
 errors_end_program(int no_abort, unsigned int cases)
 {
-	int bad = 0, i, status, tries, most = 1000;
+	int again = 0, bad = 0, i, ran, status, tries, most = 1000;
 	pid_t pid, ended;
 	char x[4];
 
@@ -6750,10 +6814,20 @@ errors_end_program(int no_abort, unsigned int cases)
 			    "%#x\n", error_in_name[i], (unsigned)status);
 			bad++;
 		}
-		/* the handler runs once, as with abort() */
-		if ((i == CAUGHT || i == HANDLER_FAILS ||
-		    i == FULL_STDERR_JUMPS_CAUGHT) &&
-		    read(abort_seen[0], x, sizeof(x)) != 1) {
+		/*
+		 * The handler runs once, as with abort().  Twice if somebody
+		 * else sent the signal, too, and the library cannot take it
+		 * away; or if a busy machine sent it late.
+		 */
+		ran = (int)read(abort_seen[0], x, sizeof(x));
+		if (i == FULL_STDERR_ABORTED && ran == 2 &&
+		    (no_sigtimedwait || !takes_signals()))
+			ran = 1;
+		if (i == FULL_STDERR_ABORTED && ran != 1 && again++ < 2)
+			i--;
+		else if ((i == CAUGHT || i == HANDLER_FAILS ||
+		    i == FULL_STDERR_ABORTED ||
+		    i == FULL_STDERR_JUMPS_CAUGHT) && ran != 1) {
 			fprintf(stderr, "the handler for SIGABRT of %s did not "
 			    "run once\n", error_in_name[i]);
 			bad++;
@@ -6834,6 +6908,7 @@ static int
 message_arrives(enum message_to where, int *status)
 {
 	static char got[1 << 20];
+	static volatile char *ready;	/* the child comes to its error */
 	size_t n = 0;
 	ssize_t r;
 	int fds[2], full, tries;
@@ -6888,17 +6963,26 @@ message_arrives(enum message_to where, int *status)
 		CHECK(read(fds[0], got, 1000) == 1000);
 	CHECK(fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) & ~O_NONBLOCK) ==
 	    0);
+	if (ready == NULL)
+		ready = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED |
+		    MAP_ANONYMOUS, -1, 0);
+	CHECK(ready != MAP_FAILED);
+	*ready = 0;
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
 		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
 		if (where == SLOW_READER)
 			signals_all_the_time();
+		*ready = 1;
 		makes_error();
 		_exit(3);
 	}
 	if (where != TERMINAL)	/* what it holds may be lost at the last close */
 		close(fds[1]);
+	for (tries = 0; where == SLOW_READER && !*ready && tries < 1000;
+	    tries++)
+		usleep(1000);
 	if (where == SLOW_READER)
 		usleep(50000);
 	for (tries = 0; tries < 1000 && ended == 0; tries++) {
@@ -7011,6 +7095,7 @@ static void
 t_error_no_sigtimedwait(void)
 {
 	otto_test_no_sigtimedwait();
+	no_sigtimedwait = 1;
 	errors_end_program(1, ~(1U << FULL_STDERR_HEARTBEAT));
 }
 
@@ -7072,7 +7157,55 @@ t_abort_refused_thread(void)
 	CHECK(killed == 0);
 }
 
+/*
+ * A sandbox may end a thread, not the program, for a system call that it does
+ * not expect; after an error the other threads would go on.  So what arrived
+ * while the message waited is asked for only if it did wait.
+ */
+static void
+sigpending_is_asked(void)
+{
+	_exit(33);
+}
+
+static void
+t_error_asks_little(void)
+{
+	static char block[4096];
+	int fds[2], full, status;
+	pid_t pid;
+
+	for (full = 0; full < 2; full++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			CHECK(pipe(fds) == 0);
+			CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+			while (full && write(fds[1], block, sizeof(block)) > 0)
+				;
+			CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+			CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+			signal(SIGABRT, returns_from_signal);
+			otto_test_on_sigpending(sigpending_is_asked);
+			makes_error();
+			_exit(3);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (full)
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 33);
+		else
+			CHECK(WIFSIGNALED(status) &&
+			    WTERMSIG(status) == SIGABRT);
+	}
+}
+
 #ifdef CLONE_NEWPID
+static void
+sleeps_on(void)
+{
+	_exit(34);
+}
+
 /*
  * Linux ignores every signal that process 1 of a container sends itself and
  * does not catch, SIGKILL too: only the trap that ends abort() is left.  If the
@@ -7080,7 +7213,7 @@ t_abort_refused_thread(void)
  * again, for good.
  */
 static int
-error_ends_pid1(int catches, int old_abort)
+error_ends_pid1(int catches, int old_abort, int refused)
 {
 	pid_t pid, ended = 0;
 	int status, tries;
@@ -7090,6 +7223,10 @@ error_ends_pid1(int catches, int old_abort)
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
+		if (refused) {
+			otto_test_refuse_signals(EPERM, 0);
+			otto_test_on_sleep(sleeps_on);
+		}
 		if (catches) {
 			signal(SIGSEGV, returns_from_signal);
 			signal(SIGBUS, returns_from_signal);
@@ -7109,6 +7246,9 @@ error_ends_pid1(int catches, int old_abort)
 	}
 	if (ended == 0)
 		(void)kill(pid, SIGKILL);	/* from outside it works */
+	if (refused && ended == pid && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == 34)
+		return 2;
 	return ended == pid && WIFSIGNALED(status) ? 0 : 1;
 }
 
@@ -7122,7 +7262,7 @@ errors_end_pid1(int old_abort)
 		pid = fork();		/* one such container for each process */
 		CHECK(pid >= 0);
 		if (pid == 0)
-			_exit(error_ends_pid1(catches, old_abort));
+			_exit(error_ends_pid1(catches, old_abort, 0));
 		CHECK(waitpid(pid, &status, 0) == pid);
 		CHECK(WIFEXITED(status));
 		if (WEXITSTATUS(status) == 77)
@@ -7148,6 +7288,30 @@ static void
 t_old_abort_ends_pid1(void)
 {
 	errors_end_pid1(1);
+}
+
+/*
+ * Where a sandbox refuses the signal to the thread, the library waits for the
+ * one to the process to end it (abort_refused_thread), but not here: the other
+ * threads would go on for a second.
+ */
+static void
+t_abort_refused_pid1(void)
+{
+	int status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(error_ends_pid1(0, 0, 1));
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status));
+	if (WEXITSTATUS(status) == 77)
+		skip("this program may not make a PID namespace here");
+	if (WEXITSTATUS(status) == 2)
+		fprintf(stderr, "it waits\n");
+	CHECK(WEXITSTATUS(status) == 0);
 }
 #endif
 
@@ -8601,6 +8765,7 @@ static const struct test tests[] = {
 	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
 	{ "error_without_abort", t_error_without_abort,	NULL,	E_OK, NULL },
 	{ "error_no_sigtimedwait", t_error_no_sigtimedwait, NULL, E_OK, NULL },
+	{ "error_asks_little",	t_error_asks_little,	NULL,	E_OK, NULL },
 	{ "random_error_ends",	t_random_error_ends,	NULL,	E_OK, NULL },
 #ifdef HAVE_RAW_FORK
 	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
@@ -8609,6 +8774,7 @@ static const struct test tests[] = {
 #ifdef CLONE_NEWPID
 	{ "error_ends_pid1",	t_error_ends_pid1,	NULL,	E_OK, NULL },
 	{ "old_abort_ends_pid1", t_old_abort_ends_pid1, NULL, E_OK, NULL },
+	{ "abort_refused_pid1", t_abort_refused_pid1,	NULL,	E_OK, NULL },
 #endif
 	{ "fork_random_reentry", t_fork_random_reentry, NULL,	E_OK, NULL },
 	{ "fork_random_inside",	t_fork_random_inside,	NULL,	E_OK, NULL },
