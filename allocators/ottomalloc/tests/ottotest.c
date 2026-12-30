@@ -3633,6 +3633,12 @@ t_munmap_fails(void)
 		otto_free(small[i]);
 }
 
+#if defined(__has_include)
+#if __has_include(<sys/sysctl.h>) && defined(MINCORE_SUPER)
+#include <sys/sysctl.h>		/* sysctlbyname() */
+#endif
+#endif
+
 /*
  * How many pages of the whole system wait to be written to swap; -1 where
  * that is not known.  Only FreeBSD has this queue.
