@@ -93,6 +93,7 @@ void	otto_test_slow_raise(void);	/* 100 ms before each */
 void	otto_test_no_sigtimedwait(void);
 void	otto_test_refuse_action(void);
 void	otto_test_on_sigpending(void (*)(void));
+void	otto_test_on_write(void (*)(void));
 /*
  * Random bytes, as malloc.c gets them; f runs once, as a signal handler may,
  * while this thread takes some that the kernel gave (fork children only); and
@@ -6584,11 +6585,20 @@ takes_signals(void)
 {
 #ifdef OTTO_HAVE_SIGTIMEDWAIT
 	struct timespec none = { 0, 0 };
-	sigset_t set;
+	sigset_t set, was, waiting;
+	int taken;
 
 	sigemptyset(&set);
-	sigaddset(&set, SIGUSR2);	/* Solaris refuses an empty set */
-	return sigtimedwait(&set, NULL, &none) == -1 && errno == EAGAIN;
+	sigaddset(&set, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &set, &was) == 0);
+	signal(SIGUSR2, returns_from_signal);
+	CHECK(kill(getpid(), SIGUSR2) == 0);
+	taken = sigtimedwait(&set, NULL, &none) == SIGUSR2;
+	/* GNU/Hurd's (glibc 2.44) returns it, and it goes on waiting */
+	CHECK(sigpending(&waiting) == 0);
+	taken = taken && sigismember(&waiting, SIGUSR2) == 0;
+	CHECK(sigprocmask(SIG_SETMASK, &was, NULL) == 0);
+	return taken;
 #else
 	return 0;
 #endif
@@ -7160,7 +7170,7 @@ t_abort_refused_thread(void)
 /*
  * A sandbox may end a thread, not the program, for a system call that it does
  * not expect; after an error the other threads would go on.  So what arrived
- * while the message waited is asked for only if it did wait.
+ * meanwhile is asked for only if the message took its time.
  */
 static void
 sigpending_is_asked(void)
@@ -7168,35 +7178,128 @@ sigpending_is_asked(void)
 	_exit(33);
 }
 
+/* 1: the library asked; 0: it did not, and the program ended */
+static int
+error_asks(int full)
+{
+	static char block[4096];
+	int fds[2], status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(pipe(fds) == 0);
+		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+		while (full && write(fds[1], block, sizeof(block)) > 0)
+			;
+		CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+		signal(SIGABRT, returns_from_signal);
+		otto_test_on_sigpending(sigpending_is_asked);
+		makes_error();
+		_exit(3);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 33)
+		return 1;
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+	return 0;
+}
+
+/*
+ * Whether a new process here can write a line to a pipe, and do what comes
+ * around that, well within the tenth of a millisecond that the library allows.
+ */
+static int
+writes_at_once(void)
+{
+	struct timespec t0, t1;
+	struct sigaction sa;
+	struct pollfd p;
+	sigset_t set, was;
+	int fds[2], status;
+	pid_t pid;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		CHECK(pipe(fds) == 0);
+		p.fd = fds[1];
+		p.events = POLLOUT;
+		(void)sigfillset(&set);
+		CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+		(void)sigprocmask(SIG_BLOCK, &set, &was);
+		(void)poll(&p, 1, 0);
+		(void)!write(fds[1], "an error of this length or so\n", 30);
+		(void)sigaction(SIGABRT, NULL, &sa);
+		CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+		_exit((t1.tv_sec - t0.tv_sec) * 1000000000LL + t1.tv_nsec -
+		    t0.tv_nsec > 50 * 1000);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static void
 t_error_asks_little(void)
 {
-	static char block[4096];
-	int fds[2], full, status;
+	int i, at_once = 0;
+
+	for (i = 0; i < 100; i++) {	/* a busy machine may take its time */
+		if (!error_asks(0))
+			return;
+		at_once += writes_at_once();
+	}
+	if (at_once < 10)
+		skip("writing a line takes too long here for a difference");
+	CHECK(!"it always asks");
+}
+
+static void
+t_error_waited_asks(void)
+{
+	CHECK(error_asks(1));
+}
+
+/*
+ * poll() may say at once that there is room, and the write() takes long all the
+ * same: a file on a busy disk.  A signal that arrives then is one whose handler
+ * must not run, since it could jump out of the error.
+ */
+static void
+signal_during_write(void)
+{
+	(void)kill(getpid(), SIGUSR1);
+	usleep(5000);
+}
+
+static void
+handler_runs(int sig)
+{
+	(void)sig;
+	_exit(34);
+}
+
+static void
+t_error_slow_write(void)
+{
+	int status;
 	pid_t pid;
 
-	for (full = 0; full < 2; full++) {
-		pid = fork();
-		CHECK(pid >= 0);
-		if (pid == 0) {
-			CHECK(pipe(fds) == 0);
-			CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
-			while (full && write(fds[1], block, sizeof(block)) > 0)
-				;
-			CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
-			CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
-			signal(SIGABRT, returns_from_signal);
-			otto_test_on_sigpending(sigpending_is_asked);
-			makes_error();
-			_exit(3);
-		}
-		CHECK(waitpid(pid, &status, 0) == pid);
-		if (full)
-			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 33);
-		else
-			CHECK(WIFSIGNALED(status) &&
-			    WTERMSIG(status) == SIGABRT);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		on_every(SIGABRT, returns_from_signal);
+		on_every(SIGUSR1, handler_runs);
+		otto_test_on_write(signal_during_write);
+		makes_error();
+		_exit(3);
 	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 34)
+		fprintf(stderr, "another signal's handler ran in the error\n");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 
 #ifdef CLONE_NEWPID
@@ -8766,6 +8869,8 @@ static const struct test tests[] = {
 	{ "error_without_abort", t_error_without_abort,	NULL,	E_OK, NULL },
 	{ "error_no_sigtimedwait", t_error_no_sigtimedwait, NULL, E_OK, NULL },
 	{ "error_asks_little",	t_error_asks_little,	NULL,	E_OK, NULL },
+	{ "error_waited_asks",	t_error_waited_asks,	NULL,	E_OK, NULL },
+	{ "error_slow_write",	t_error_slow_write,	NULL,	E_OK, NULL },
 	{ "random_error_ends",	t_random_error_ends,	NULL,	E_OK, NULL },
 #ifdef HAVE_RAW_FORK
 	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
