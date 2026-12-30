@@ -141,6 +141,7 @@ All runs used ASan+UBSan (clang 19) on Linux x86_64, with `tests/fuzz_ops.c`.
 | After lazy init and dlclose release, built-in 15 s (4 threads) and libFuzzer 60 s (4 workers) | all 15 / none, C, U, CFGJ | Clean: libFuzzer coverage about 1,470–1,555 edges and 9,400–10,100 features, corpus 4,382 inputs. |
 | 2026-12-28, with #41 to #47: built-in, 1 and 4 threads, 30 s each, gcc 14 and clang 19 (NetBSD 11.1: gcc 12; Alpine 3.25, musl: gcc 15; Solaris 11.4: gcc 15, UBSan only); TSan 20 s and 30 s; libFuzzer 20 s and 30 s | none, C, F, G, J, JJ, S, R, U, CFGJ, `<<<<<<`, `>>>>`, `++++`, `--`, UJJ, GU, GUJJ, CFGUJJ, FJJ, Gm / default and `m` | Clean. |
 | 2026-12-29, with #48 to #53: built-in, 1 and 4 threads, 30 s each, gcc 14 and clang 19, as it is and with the kernel's mapping calls failing now and then (`make fuzz-nomem`); TSan and libFuzzer 20 s and 30 s | none, C, F, G, J, JJ, S, R, U, CFGJ, `<<<<<<`, `>>>>`, `++++`, `--` / default and `m` | Clean. About half of the built-in runs came before #53 and the end of #50. |
+| 2026-12-29, the final code on FreeBSD 15.2 and NetBSD 11.1 amd64: built-in, 1 and 4 threads, 30 s each, gcc and clang on both | none, C, U, CFGJ, S; with failing mapping calls none, C, G, CFGSU | Clean. |
 
 Until 2026-12-27 the fuzzers read the machine's `/etc/ottomalloc.conf`, whose options would have been added to every set in this table. They no longer do (`tests/check_noconf.sh`, from obsdmalloc). The machine used on that date had no such file.
 
