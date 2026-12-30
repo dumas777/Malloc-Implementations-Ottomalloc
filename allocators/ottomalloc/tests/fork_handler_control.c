@@ -4,7 +4,9 @@
  *
  *   signal	fork() in a signal handler that interrupted fork(), while the
  *		handlers of pthread_atfork() run
- *   threads	the same in a program with a second thread
+ *   returns	the same, and the child made there does not end, but returns
+ *		from the handler into the outer fork()
+ *   threads	the same as "signal" in a program with a second thread
  *   handler	fork() in such a handler itself
  *   pairs	the same; does the inner fork() run a "parent" handler without
  *		its "prepare" handler?  musl's does, if the handler that forks
@@ -21,6 +23,7 @@
  * in a program with more than one thread (1.2.6).  Solaris 11.4 refuses the
  * third with EDEADLK, holds signals back until the handlers have run, runs no
  * handlers for a fork() in a signal handler, and hangs in the last case.
+ * On GNU/Hurd a child hangs that returns ("returns"; glibc 2.44, 2026-12-30).
  * Where the inner fork() hangs or is refused, the test is skipped, and says
  * so; where the C library is fixed, it is strict again by itself.
  *
@@ -38,10 +41,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t todo, inner, refused;
-static int in_handler, prepares, unpaired;
+static int in_handler, prepares, unpaired, returns, in_child;
+
+/* As waitpid(), but says so by SIGALRM, and leaves nothing behind, if it hangs. */
+static void
+wait_for(pid_t pid)
+{
+	struct timespec ms10 = { 0, 10000000 };
+	int i, status;
+
+	for (i = 0; i < 300; i++) {
+		if (waitpid(pid, &status, WNOHANG) == pid)
+			return;
+		(void)nanosleep(&ms10, NULL);
+	}
+	(void)kill(pid, SIGKILL);
+	(void)waitpid(pid, &status, 0);
+	(void)raise(SIGALRM);
+}
 
 static void
 forks(int sig)
@@ -52,8 +73,19 @@ forks(int sig)
 	(void)sig;
 	todo = 0;
 	pid = fork();
+	if (pid == 0 && returns) {
+		in_child = 1;
+		errno = saved;
+		return;
+	}
 	if (pid == 0)
 		_exit(0);
+	if (pid > 0 && returns) {
+		wait_for(pid);
+		inner++;
+		errno = saved;
+		return;
+	}
 	if (pid < 0 && errno == EDEADLK)
 		refused = 1;
 	if (pid > 0 && waitpid(pid, &status, 0) == pid)
@@ -172,6 +204,7 @@ main(int argc, char *argv[])
 	if (sigaction(SIGUSR1, &sa, NULL) != 0 ||
 	    pthread_atfork(prepare, NULL, NULL) != 0)
 		return 2;
+	returns = strcmp(how, "returns") == 0;
 	in_handler = strcmp(how, "handler") == 0 || strcmp(how, "pairs") == 0;
 	if (strcmp(how, "pairs") == 0 && (pthread_atfork(NULL, NULL, NULL) != 0 ||
 	    pthread_atfork(counts_up, counts_down, NULL) != 0))
@@ -186,6 +219,8 @@ main(int argc, char *argv[])
 		_exit(0);
 	if (pid < 0 || waitpid(pid, &status, 0) != pid)
 		return 2;
+	if (in_child)
+		_exit(0);
 	if (refused)
 		return 3;
 	if (unpaired)

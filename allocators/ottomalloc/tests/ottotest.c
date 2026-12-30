@@ -4654,12 +4654,12 @@ forks_with_late_signals(void)
 /*
  * What fork() itself does then, without the library: asks
  * fork_handler_control, which is next to this program or in tests/.  how:
- * "signal" (a signal handler forks), "threads" (the same with a second
- * thread), "handler" (a fork handler forks), "pairs" (the same: does the inner
- * fork() run a "parent" handler without its "prepare"?), "held" (are signals
- * held back while the handlers run?), "alone" (does a fork() in a signal
- * handler run the handlers?), "exit" (does exit() end while another thread is
- * inside fork()?).
+ * "signal" (a signal handler forks), "returns" (and its child returns into the
+ * outer fork()), "threads" (the same as "signal" with a second thread),
+ * "handler" (a fork handler forks), "pairs" (the same: does the inner fork()
+ * run a "parent" handler without its "prepare"?), "held" (are signals held back
+ * while the handlers run?), "alone" (does a fork() in a signal handler run the
+ * handlers?), "exit" (does exit() end while another thread is inside fork()?).
  */
 enum { FORK_WORKS, FORK_HANGS, FORK_REFUSED, FORK_UNPAIRED, SIGNALS_HELD,
 	RUNS_NO_HANDLERS };
@@ -4781,7 +4781,7 @@ t_fork_signal_threads(void)
 static void
 t_fork_signal_returns(void)
 {
-	may_hang(children_return, "signal");
+	may_hang(children_return, "returns");
 }
 
 static void
