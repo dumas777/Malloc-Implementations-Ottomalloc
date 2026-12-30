@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
@@ -7804,8 +7805,16 @@ page_is_closed(int sig)
 static int
 peek(uintptr_t at, unsigned char *buf, size_t n)
 {
+	struct stat st;
+
 	if (sigsetjmp(out_of_peek, 0) != 0) {
 		peeking = 0;
+		/*
+		 * On GNU/Hurd, two such jumps in a row make the next mapping
+		 * call fail once (measured without obsdmalloc).  Any call that
+		 * sends a message in between prevents that.
+		 */
+		(void)fstat(STDERR_FILENO, &st);
 		return -1;
 	}
 	peeking = 1;
