@@ -11,6 +11,9 @@
  * stderr, or SIGSEGV/SIGBUS.  Every child gets a timeout, which catches
  * deadlocks.
  */
+#ifndef _REENTRANT
+#define _REENTRANT		/* illumos: an errno for each thread */
+#endif
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -58,8 +61,9 @@ void	otto_test_set_thread_pool(unsigned);
 long	otto_test_locks(void);
 /*
  * The library's next n mappings succeed and the ones after them fail (n < 0:
- * none does), and its every mprotect() fails (1) or not (0), as when memory
- * or the number of mappings runs out.
+ * none does), and its every mprotect() (1), munmap() (2) or both (3) fail or
+ * not (0), as when memory or the number of mappings runs out.  With 4 the
+ * mappings fail with EAGAIN, as Linux says when no more may be locked.
  */
 void	otto_test_nomem(long, int);
 /*
@@ -2758,6 +2762,15 @@ t_randmap_fallback(void)
 }
 
 /*
+ * The test's own number for mseal(2), so that a library built with headers
+ * that lack it fails here instead of being excused (OTTO FIX #48).
+ */
+#if defined(__linux__) && !defined(SYS_mseal) && !defined(__alpha__) && \
+    !defined(__mips__) && !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#endif
+
+/*
  * Can this kernel lock a mapping's protection for good?  Asked of a
  * scratch mapping, independently of the library: Linux 6.10+ mseal(2),
  * FreeBSD's PROT_MAX.  0: the library cannot either, nothing to check.
@@ -3245,21 +3258,24 @@ t_malloc0_nomem(void)
 /*
  * OTTO FIX (#45): the results of mprotect() were ignored.  Freeing the last
  * block of a page of malloc(0) opens the page for the cache; when that
- * failed, writing the junk crashed.
+ * failed, writing the junk crashed.  Enough blocks for some twenty pages of
+ * any size: free() holds a few blocks back, and with only one page in each
+ * of the four lists (5000 blocks, 64K pages) they kept every page in use.
  */
 static void
 t_malloc0_reopen_fails(void)
 {
-	static void *p[5000];
-	int i;
+	size_t i, n = scaled(5000);
+	void **p = otto_malloc(n * sizeof(*p));
 
-	for (i = 0; i < 5000; i++)
+	CHECK(p != NULL);
+	for (i = 0; i < n; i++)
 		CHECK((p[i] = otto_malloc(0)) != NULL);
 	otto_test_nomem(-1, 1);
-	for (i = 0; i < 5000; i++)
+	for (i = 0; i < n; i++)
 		otto_free(p[i]);
 	otto_test_nomem(-1, 0);
-	for (i = 0; i < 5000; i++)
+	for (i = 0; i < n; i++)
 		CHECK((p[i] = otto_malloc(1 + i % 100)) != NULL);
 }
 
@@ -3318,7 +3334,40 @@ t_close_fails_fresh(void)
 }
 
 /*
- * ... and a cached block that could not be opened again was returned
+ * OTTO FIX (#49): with option U, a block that cannot be closed does not go to
+ * the cache, but by then the big cache may have dropped another to make room.
+ * That one's slot must be empty: its memory is unmapped, and may be
+ * anybody's by now.
+ * (Without junk, which would write all 40 pages of every block.)
+ */
+static void
+t_close_fails_evicts(void)
+{
+	size_t sz = 40 * (size_t)sysconf(_SC_PAGESIZE);
+	static void *p[600];
+	int i;
+
+	for (i = 0; i < 600; i++)
+		CHECK((p[i] = otto_malloc(sz)) != NULL);
+	for (i = 0; i < 300; i++)
+		otto_free(p[i]);			/* fills the cache */
+	otto_test_nomem(-1, 1);
+	for (; i < 600; i++)
+		otto_free(p[i]);
+	otto_test_nomem(-1, 0);
+	for (i = 0; i < 600; i++) {
+		p[i] = otto_malloc(sz);
+		if (p[i] == NULL)
+			fprintf(stderr, "no memory for block %d\n", i);
+		CHECK(p[i] != NULL);
+		memset(p[i], i, 100);
+	}
+	for (i = 0; i < 600; i++)
+		CHECK(*(unsigned char *)p[i] == (unsigned char)i);
+}
+
+/*
+ * OTTO FIX (#45): a cached block that could not be opened again was returned
  * closed.  It must be NULL, and the block must still be good afterwards.
  */
 static void
@@ -3350,6 +3399,480 @@ t_open_fails(void)
 	}
 }
 
+/*
+ * OTTO FIX (#49): at Linux's limit on mappings, mprotect() and munmap() of a
+ * part of a mapping fail, and that aborted the program.  Here every
+ * mprotect() fails: no guard page means no memory, never a block without
+ * one, and all is well afterwards.
+ */
+static void
+t_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz;
+	volatile char *p;
+	char *old;
+	void *q;
+	int i;
+
+	old = otto_malloc(3 * pg);
+	CHECK(old != NULL);
+	memset(old, 7, 3 * pg);
+	/* a small block of pages, one for the big cache, one for neither */
+	for (i = 0; i < 3; i++) {
+		sz = (i == 0 ? 3 : i == 1 ? 40 : 600) * pg;
+		otto_test_nomem(-1, 1);
+		errno = 0;
+		CHECK(otto_malloc(sz) == NULL && errno == ENOMEM);
+		q = NULL;
+		CHECK(otto_posix_memalign(&q, 4 * pg, sz) == ENOMEM);
+		CHECK(otto_realloc(old, sz + pg) == NULL);
+		otto_test_nomem(-1, 0);
+		p = otto_malloc(sz);
+		CHECK(p != NULL);
+		memset((char *)p, 1, sz);
+		CHECK(faults(p + sz));
+		otto_free((char *)p);
+		CHECK(otto_posix_memalign(&q, 4 * pg, sz) == 0);
+		memset(q, 1, sz);
+		CHECK(faults((char *)q + sz));
+		otto_free(q);
+	}
+	CHECK(old[0] == 7 && old[3 * pg - 1] == 7);
+	otto_free(old);
+}
+
+/*
+ * ... and a block that shrinks keeps its pages, but is otherwise as if it
+ * had shrunk: the size, the canary, and no old canary left to read.
+ */
+static void
+t_shrink_guard_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = 8 * pg - 100;
+	size_t small = 2 * pg + 100, i, same = 0;
+	unsigned char *p, *q, canary[32];
+	const char *o = getenv("OTTO_MALLOC_OPTIONS");
+
+	p = otto_malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sz; i++)
+		p[i] = (unsigned char)i;
+	memcpy(canary, p + sz, sizeof(canary));
+	otto_test_nomem(-1, 1);
+	q = otto_realloc(p, small);
+	otto_test_nomem(-1, 0);
+	CHECK(q == p);
+	for (i = 0; i < small; i++)
+		CHECK(q[i] == (unsigned char)i);
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (o != NULL && strchr(o, 'C') != NULL)
+		CHECK(same < sizeof(canary) / 2);
+	CHECK(otto_malloc_usable_size(q) == small);
+	/* its size is the new one for everyone */
+	q = otto_recallocarray(q, small, small + 1, 1);
+	CHECK(q != NULL && q[small - 1] == (unsigned char)(small - 1) &&
+	    q[small] == 0);
+	otto_freezero(q, small + 1);
+}
+
+/*
+ * OTTO FIX (#50): a block that kept its pages when it shrank has its canary
+ * in the middle of them.  When it was resized again, to fewer pages than it
+ * had, that canary became data: readable, and so good for a forgery.
+ */
+static void
+t_shrink_regrow_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, j, k, same;
+	size_t first[2] = { 2 * pg + 100, 4 * pg + 100 };
+	size_t second[4] = { 3 * pg, 4 * pg, 5 * pg + 10, 6 * pg };
+	unsigned char *p, *q, canary[32];
+
+	for (i = 0; i < 2; i++) {
+		for (j = 0; j < 4; j++) {
+			p = otto_malloc(8 * pg);
+			CHECK(p != NULL);
+			memset(p, 0x11, 8 * pg);
+			otto_test_nomem(-1, 1);
+			q = otto_realloc(p, first[i]);
+			otto_test_nomem(-1, 0);
+			CHECK(q == p);
+			memcpy(canary, p + first[i], sizeof(canary));
+			q = otto_realloc(p, second[j]);
+			CHECK(q != NULL);
+			/* in the page that is closed now, if it shrank */
+			if (second[j] >= first[i] + sizeof(canary)) {
+				same = 0;
+				for (k = 0; k < sizeof(canary); k++)
+					same += q[first[i] + k] == canary[k];
+				CHECK(same < sizeof(canary) / 2);
+			}
+			otto_free(q);
+		}
+	}
+}
+
+/*
+ * OTTO FIX (#52): a small allocation that failed left whatever errno the
+ * system had set.
+ */
+static void
+t_nomem_errno(void)
+{
+	size_t i, n = 0;
+	void *p;
+
+	otto_free(otto_malloc(1));
+	otto_test_nomem(0, 4);
+	for (i = 0; i < 100000; i++) {
+		errno = 0;
+		p = otto_malloc(100);
+		if (p == NULL) {
+			n++;
+			CHECK(errno == ENOMEM);
+			break;
+		}
+	}
+	errno = 0;
+	p = otto_malloc_conceal(100);
+	CHECK(p == NULL && errno == ENOMEM);
+	otto_test_nomem(-1, 0);
+	CHECK(n == 1);
+}
+
+static void
+t_shrink_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	volatile char *p = otto_malloc(8 * pg);
+
+	CHECK(p != NULL);
+	otto_test_nomem(-1, 1);
+	p = otto_realloc((char *)p, 2 * pg + 100);
+	otto_test_nomem(-1, 0);
+	CHECK(p != NULL);
+	p[2 * pg + 100] ^= 0x5a;
+	otto_free((char *)p);
+}
+
+/*
+ * ... and here every munmap() fails: free() and realloc() lose the pages,
+ * aligned allocation fails, and what must be cleared is.
+ */
+static void
+t_munmap_fails(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), i, n = 3000;
+	unsigned char *p, *big[70];
+	static void *small[3000];
+	void *q = NULL;
+	pid_t child;
+	int r, k, fd[2];
+	char c;
+
+	for (i = 0; i < n; i++)
+		CHECK((small[i] = otto_malloc(2000)) != NULL);
+	/* more than the big cache holds, and one that no cache takes */
+	for (i = 0; i < 70; i++)
+		CHECK((big[i] = otto_malloc((40 + i) * pg)) != NULL);
+	p = otto_malloc(600 * pg);
+	CHECK(p != NULL);
+	otto_test_nomem(-1, 2);
+	for (i = 0; i < n; i++)
+		otto_free(small[i]);
+	for (i = 0; i < 70; i++)
+		otto_free(big[i]);
+	otto_free(p);
+	p = otto_malloc(20 * pg);
+	CHECK(p != NULL);
+	memset(p, 3, 20 * pg);
+	p = otto_realloc(p, 5 * pg);
+	CHECK(p != NULL && p[0] == 3 && p[5 * pg - 1] == 3);
+	otto_free(p);
+	r = otto_posix_memalign(&q, 4 * pg, 3 * pg);
+	CHECK(r == ENOMEM);
+	/*
+	 * no cache takes these.  Locked, as secrets often are, and shared
+	 * with a child: the kernel then does not drop the contents by
+	 * itself (Linux: if locked; Solaris, which lets only root lock
+	 * memory: if shared).
+	 */
+	for (k = 0; k < 2; k++) {
+		p = otto_malloc_conceal(3 * pg);
+		CHECK(p != NULL);
+		(void)mlock(p, 1);
+		memset(p, 0x5a, 3 * pg);
+		CHECK(pipe(fd) == 0);
+		child = fork();
+		CHECK(child != -1);
+		if (child == 0) {
+			/* until the parent is done, or gone */
+			close(fd[1]);
+			_exit(read(fd[0], &c, 1) == 0 ? 0 : 1);
+		}
+		close(fd[0]);
+		/* all of the block, even if told to clear less: OTTO FIX (#53) */
+		otto_freezero(p, k == 0 ? 3 * pg : 10);
+		for (i = 0; i < 3 * pg; i++)
+			if (((volatile unsigned char *)p)[i] != 0)
+				break;
+		if (i < 3 * pg)
+			fprintf(stderr, "byte %zu is still there after "
+			    "freezero(p, %zu)\n", i, k == 0 ? 3 * pg : 10);
+		CHECK(i == 3 * pg);
+		close(fd[1]);
+		CHECK(waitpid(child, &r, 0) == child && r == 0);
+	}
+	otto_test_nomem(-1, 0);
+	for (i = 0; i < n; i++) {
+		CHECK((small[i] = otto_malloc(2000)) != NULL);
+		memset(small[i], 1, 2000);
+	}
+	for (i = 0; i < n; i++)
+		otto_free(small[i]);
+}
+
+/*
+ * How many pages of the whole system wait to be written to swap; -1 where
+ * that is not known.  Only FreeBSD has this queue.
+ */
+static long
+pages_for_swap(void)
+{
+#if defined(__has_include)
+#if __has_include(<sys/sysctl.h>) && defined(MINCORE_SUPER)
+	unsigned int v = 0;
+	size_t len = sizeof(v);
+
+	if (sysctlbyname("vm.stats.vm.v_laundry_count", &v, &len, NULL,
+	    0) == 0 && len == sizeof(v))
+		return (long)v;
+#endif
+#endif
+	return -1;
+}
+
+/*
+ * Does mincore() say of a page just written that it is modified?  FreeBSD's
+ * says 0 for every page on powerpc64 (e5500), which means nothing.
+ */
+static int
+mincore_tells(const unsigned char *p, size_t pg)
+{
+#if defined(MINCORE_MODIFIED) && defined(MINCORE_MODIFIED_OTHER)
+	char v = 0;
+
+	return mincore((void *)(uintptr_t)p, pg, &v) == 0 &&
+	    (v & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER)) != 0;
+#else
+	(void)p;
+	(void)pg;
+	return 0;
+#endif
+}
+
+/*
+ * How many of these n pages still hold data, as far as the kernel is
+ * concerned.  All were filled with bytes other than 0.  A page given back
+ * reads as 0 at once on some systems.  Others take it when they need memory,
+ * and until then only no longer count it as modified.  FreeBSD's mincore()
+ * says so after MADV_DONTNEED too, but then the page waits to be written to
+ * swap: before is what pages_for_swap() said before the pages were advised.
+ * ask: what mincore_tells() said; if not, only the contents count.
+ */
+static size_t
+pages_held(const unsigned char *p, size_t n, size_t pg, long before, int ask)
+{
+	long now = pages_for_swap();
+	size_t i, held = 0;
+
+	(void)ask;
+	for (i = 0; i < n; i++) {
+#if defined(MINCORE_MODIFIED) && defined(MINCORE_MODIFIED_OTHER)
+		char v = 0;
+
+		if (ask && mincore((void *)(uintptr_t)(p + i * pg), pg, &v) ==
+		    0 &&
+		    !(v & (MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER)))
+			continue;
+#endif
+		if (((const volatile unsigned char *)p)[i * pg + pg - 1] != 0)
+			held++;
+	}
+	if (held == 0 && before >= 0 && now - before > (long)(n / 2))
+		held = (size_t)(now - before);
+	return held;
+}
+
+/*
+ * OTTO FIX (#49): pages that could not be unmapped are lost, but their memory
+ * must go back to the system.  MADV_DONTNEED does that on Linux only.
+ */
+static void
+t_munmap_fails_memory(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), n = 600, held;
+	unsigned char *p, *q;
+	long before;
+	int ask;
+
+	/* more than any cache takes, and enough to stand out in a count */
+	if (n * pg < 16 * 1024 * 1024)
+		n = 16 * 1024 * 1024 / pg;
+	p = otto_malloc(n * pg);
+	CHECK(p != NULL);
+	memset(p, 0x5a, n * pg);
+	ask = mincore_tells(p, pg);
+	CHECK(pages_held(p, n, pg, -1, ask) == n);
+	before = pages_for_swap();
+	otto_test_nomem(-1, 2);
+	otto_free(p);
+	otto_test_nomem(-1, 0);
+	held = pages_held(p, n, pg, before, ask);
+	if (held == 0)
+		return;
+	/*
+	 * Does this system take memory back at all, and show it?  MADV_FREE
+	 * first: after MADV_DONTNEED Solaris has the pages on their way to
+	 * swap, and keeps them (OTTO FIX #49).
+	 */
+	q = mmap(NULL, n * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+	    -1, 0);
+	CHECK(q != MAP_FAILED);
+	memset(q, 0x5a, n * pg);
+	before = pages_for_swap();
+#ifdef MADV_FREE
+	(void)madvise((void *)q, n * pg, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise((void *)q, n * pg, MADV_DONTNEED);
+#endif
+	if (pages_held(q, n, pg, before, ask) != 0)
+		skip("madvise() gives no memory back here, or does not show it");
+	fprintf(stderr, "%zu of %zu lost pages keep their memory\n", held, n);
+	CHECK(held == 0);
+}
+
+/*
+ * OTTO FIX (#50): the canary of a freed block stayed in memory, for the next
+ * owner to read and to use for an overflow of a later block there.  By
+ * chance a byte of junk equals the canary's: count.
+ */
+static void
+canary_gone(size_t sz)
+{
+	unsigned char canary[15];	/* the slot's: 208 bytes or more */
+	void *keep[64];
+	volatile unsigned char *p;
+	size_t i, same = 0;
+
+	for (i = 0; i < 64; i++)	/* keep its page in use */
+		CHECK((keep[i] = otto_malloc(sz)) != NULL);
+	p = otto_malloc(sz);
+	CHECK(p != NULL);
+	for (i = 0; i < sizeof(canary); i++)
+		canary[i] = p[sz + i];
+	otto_free((void *)p);
+	if (faults((volatile char *)p))
+		skip("freed memory is out of reach here");
+	for (i = 0; i < sizeof(canary); i++)
+		same += p[sz + i] == canary[i];
+	if (same >= sizeof(canary) / 2)
+		fprintf(stderr, "%zu of %zu canary bytes readable after free() "
+		    "of %zu bytes\n", same, sizeof(canary), sz);
+	CHECK(same < sizeof(canary) / 2);
+	for (i = 0; i < 64; i++)
+		otto_free(keep[i]);
+}
+
+static void
+t_free_hides_canary(void)
+{
+	canary_gone(193);
+}
+
+static void
+t_free_hides_canary_large(void)
+{
+	canary_gone((size_t)sysconf(_SC_PAGESIZE) + 900);
+}
+
+/*
+ * OTTO FIX (#50): a block resized to just under a page starts where its page does, but
+ * free() takes it for one that is shifted to the page's end, which has no
+ * canary.  realloc() wrote one all the same: free() neither checked it nor
+ * removed it, and the next owner could read it.  What lies behind such a
+ * block must be all the same: junk, or the program's own old bytes.
+ */
+static void
+t_realloc_page_no_canary(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), sz = pg - 15, i, j, other;
+	size_t from[3] = { pg, pg / 4 * 3, pg - 1 };
+	unsigned char *p;
+
+	for (i = 0; i < 3; i++) {
+		p = otto_malloc(from[i]);
+		CHECK(p != NULL);
+		memset(p, 0x11, from[i]);
+		p = otto_realloc(p, sz);
+		CHECK(p != NULL && p[0] == 0x11 && p[pg / 4 * 3 - 1] == 0x11);
+		for (other = 0, j = sz + 1; j < pg; j++)
+			other += p[j] != p[sz];
+		if (other > 1)
+			fprintf(stderr, "a canary behind a block of %zu bytes "
+			    "that had %zu\n", sz, from[i]);
+		CHECK(other <= 1);
+		otto_free(p);
+	}
+}
+
+/*
+ * OTTO FIX (#50): with the canary of a freed block gone, a double free must
+ * still be called that, and not "canary corrupted".  Large enough that not
+ * every byte is filled when it is freed: that gave a hint.
+ */
+static void
+t_double_free_canary(void)
+{
+	void *p = otto_malloc(200);
+
+	otto_free(p);
+	otto_free(p);
+}
+
+/* A thread sees the library's errors in its own errno (obsdmalloc's #48). */
+static void *
+errno_thread(void *arg)
+{
+	/* the library refuses the first by itself, the kernel the second */
+	volatile size_t most = SIZE_MAX - 100, huge = SIZE_MAX / 2;
+	void *p, *q = NULL;
+
+	errno = 0;
+	p = otto_malloc(most);
+	CHECK(p == NULL && errno == ENOMEM);
+	errno = 0;
+	p = otto_calloc(most, 2);
+	CHECK(p == NULL && errno == ENOMEM);
+	errno = 0;
+	p = otto_malloc(huge);
+	CHECK(p == NULL && errno == ENOMEM);
+	CHECK(otto_posix_memalign(&q, 4096, most) == ENOMEM && q == NULL);
+	CHECK(otto_posix_memalign(&q, 4096, huge) == ENOMEM && q == NULL);
+	return arg;
+}
+
+static void
+t_errno_in_thread(void)
+{
+	pthread_t t;
+
+	CHECK(pthread_create(&t, NULL, errno_thread, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+}
+
 #define OPT(o)	"OTTO_MALLOC_OPTIONS=" o
 
 static const struct test tests[] = {
@@ -3377,6 +3900,26 @@ static const struct test tests[] = {
 	    E_ABORT, "mimmutable1 failed" },
 	{ "fork_no_seal",	t_fork_no_seal,		NULL,	E_OK, NULL },
 	{ "small_sizes_S",	t_small_sizes,		OPT("S"), E_OK, NULL },
+	{ "errno_in_thread",	t_errno_in_thread,	NULL,	E_OK, NULL },
+	{ "guard_fails",	t_guard_fails,		OPT("G"), E_OK, NULL },
+	{ "close_fails_evicts",	t_close_fails_evicts,	OPT("jjU"), E_OK, NULL },
+	{ "guard_fails_all",	t_guard_fails,		OPT("CFGJJU"), E_OK, NULL },
+	{ "shrink_guard_fails",	t_shrink_guard_fails,	OPT("CG"), E_OK, NULL },
+	{ "shrink_guard_fails_G", t_shrink_guard_fails,	OPT("G"), E_OK, NULL },
+	{ "shrink_regrow_canary", t_shrink_regrow_canary, OPT("CG"), E_OK, NULL },
+	{ "shrink_canary",	t_shrink_canary,	OPT("CG"), E_ABORT,
+	    "canary corrupted" },
+	{ "nomem_errno",	t_nomem_errno,		NULL,	E_OK, NULL },
+	{ "munmap_fails",	t_munmap_fails,		NULL,	E_OK, NULL },
+	{ "munmap_fails_CGU",	t_munmap_fails,		OPT("CGU"), E_OK, NULL },
+	{ "munmap_fails_memory", t_munmap_fails_memory,	NULL,	E_OK, NULL },
+	{ "free_hides_canary",	t_free_hides_canary,	OPT("C"), E_OK, NULL },
+	{ "free_hides_canary_large", t_free_hides_canary_large, OPT("C"), E_OK,
+	    NULL },
+	{ "realloc_page_no_canary", t_realloc_page_no_canary, OPT("C"),
+	    E_OK, NULL },
+	{ "double_free_C",	t_double_free_canary,	OPT("C"), E_ABORT,
+	    "double free 0x" },
 	{ "large_sizes",	t_large_sizes,		NULL,	E_OK, NULL },
 	{ "bigcache_1_slot",	t_bigcache_tiny,	OPT("<<<<<<"), E_OK, NULL },
 	{ "bigcache_2_slots",	t_bigcache_tiny,	OPT("<<<<<"), E_OK, NULL },

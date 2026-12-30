@@ -527,7 +527,7 @@ static void
 omalloc_init(void)
 {
 	const char *p;
-	char *q, b[16];
+	char *q, b[OTTO_CONF_LETTERS + 2];	/* OTTO FIX (#51) */
 	int i, j;
 	const int mib[2] = { CTL_VM, VM_MALLOC_CONF };
 	size_t sb;
@@ -835,6 +835,47 @@ open_size(size_t sz)
 }
 
 /*
+ * OTTO FIX (#49): munmap() of a part of a mapping can fail with ENOMEM: it
+ * leaves two mappings, and Linux limits their number (vm.max_map_count).
+ * That is no corruption, but it aborted the program, in free() too.
+ * Returns 1 then, and nothing is unmapped.
+ */
+static int
+unmap_refused(struct dir_info *d, void *p, size_t sz)
+{
+	if (munmap(p, sz) == 0) {
+		STATS_SUB(d->malloc_used, sz);
+		return 0;
+	}
+	if (errno != ENOMEM)
+		wrterror(d, "munmap %p", p);
+	return 1;
+}
+
+/*
+ * Unmap, or lose the pages: they are never used again.  The first clear
+ * bytes, which must be accessible, are cleared if so.  The system takes the
+ * memory back, unless it is locked.  On Linux MADV_DONTNEED does that at
+ * once; elsewhere it is only a hint, the pages keep their contents, and
+ * MADV_FREE gives the memory back.  MADV_FREE comes first: Solaris starts
+ * to write the pages to swap at MADV_DONTNEED, and then keeps them.
+ */
+static void
+release(struct dir_info *d, void *p, size_t sz, size_t clear)
+{
+	if (!unmap_refused(d, p, sz))
+		return;
+	if (clear > 0)
+		explicit_bzero(p, clear);
+#ifdef MADV_FREE
+	(void)madvise(p, sz, MADV_FREE);
+#endif
+#ifdef MADV_DONTNEED
+	(void)madvise(p, sz, MADV_DONTNEED);
+#endif
+}
+
+/*
  * Cache maintenance.
  * Opposed to the regular region data structure, the sizes in the
  * cache are in MALLOC_PAGESIZE units.
@@ -883,17 +924,19 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 			tmp = d->bigcache[i].psize << MALLOC_PAGESHIFT;
 			if (!mopts.malloc_freeunmap)
 				validate_junk(d, r, open_size(tmp));
-			if (munmap(r, tmp))
-				 wrterror(d, "munmap %p", r);
-			STATS_SUB(d->malloc_used, tmp);
+			release(d, r, tmp, 0);		/* OTTO FIX (#49) */
+			d->bigcache[i].page = NULL;
+			d->bigcache[i].psize = 0;
 		}
 		
 		if (clear > 0)
 			explicit_bzero(p, clear);
 		if (mopts.malloc_freeunmap) {
-			if (mprotect(p, sz, PROT_NONE))
-				/* OTTO FIX (#7): was r, possibly unset */
-				wrterror(d, "mprotect %p", p);
+			/* OTTO FIX (#49): as for the small cache, below */
+			if (mprotect(p, sz, PROT_NONE)) {
+				release(d, p, sz, 0);
+				return;
+			}
 		} else
 			junk_free(d->malloc_junk, p, open_size(sz));
 		d->bigcache[i].page = p;
@@ -902,9 +945,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		return;
 	}
 	if (psz > MAX_SMALLCACHEABLE_SIZE || d->smallcache[psz - 1].max == 0) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
-		STATS_SUB(d->malloc_used, sz);
+		release(d, p, sz, clear);
 		return;
 	}
 	cache = &d->smallcache[psz - 1];
@@ -912,9 +953,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		explicit_bzero(p, clear);
 	/* OTTO FIX (#45): if it can't be closed, it must not stay in the cache */
 	if (mopts.malloc_freeunmap && mprotect(p, sz, PROT_NONE)) {
-		if (munmap(p, sz))
-			wrterror(d, "munmap %p", p);
-		STATS_SUB(d->malloc_used, sz);
+		release(d, p, sz, 0);
 		return;
 	}
 	if (cache->length == cache->max) {
@@ -926,9 +965,7 @@ unmap(struct dir_info *d, void *p, size_t sz, size_t clear)
 		*(uintptr_t*)&r &= ~1UL;
 		if (!fresh && !mopts.malloc_freeunmap)
 			validate_junk(d, r, open_size(sz));
-		if (munmap(r, sz))
-			wrterror(d, "munmap %p", r);
-		STATS_SUB(d->malloc_used, sz);
+		release(d, r, sz, 0);
 		cache->length--;
 	} else
 		i = cache->length;
@@ -1453,17 +1490,20 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 		if (DO_STATS)
 			caller = pool->caller;
 #endif
-		if (insert(pool, p, sz, caller)) {
+		/*
+		 * OTTO FIX (#49): no guard page (at Linux's limit on mappings),
+		 * no memory; this aborted.  Whoever takes the block from the
+		 * cache closes its guard page, or fails like this.
+		 */
+		if ((mopts.malloc_guard &&
+		    mprotect((char *)p + psz - mopts.malloc_guard,
+		    mopts.malloc_guard, PROT_NONE)) ||
+		    insert(pool, p, sz, caller)) {
 			unmap(pool, p, psz, 0);
 			errno = ENOMEM;
 			return NULL;
 		}
-		if (mopts.malloc_guard) {
-			if (mprotect((char *)p + psz - mopts.malloc_guard,
-			    mopts.malloc_guard, PROT_NONE))
-				wrterror(pool, "mprotect");
-			STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
-		}
+		STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
 
 		if (MALLOC_MOVE_COND(sz)) {
 			/* fill whole allocation */
@@ -1492,6 +1532,8 @@ omalloc(struct dir_info *pool, size_t sz, int zero_fill)
 	} else {
 		/* takes care of SOME_JUNK */
 		p = malloc_bytes(pool, sz);
+		if (p == NULL)		/* OTTO FIX (#52): was the system's */
+			errno = ENOMEM;
 		if (zero_fill && p != NULL && sz > 0)
 			memset(p, 0, sz);
 	}
@@ -1750,6 +1792,28 @@ check_delayed(struct dir_info *pool, void *p, const char *what)
 			wrterror(pool, "%s %p", what, p);
 }
 
+/*
+ * OTTO FIX (#17): a block that grows or moves in place would make its old
+ * canary readable as data, and a canary that can be read can be forged
+ * (it depends only on its address and the key, #16).  Overwrite it with
+ * junk first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
+ * OTTO FIX (#50): the same when a block is freed.  The next owner of the
+ * memory could read the old canary, and it is good again for a later block
+ * of the same size there.
+ */
+static inline void
+hide_canary(void *p, size_t from, size_t end)
+{
+	size_t n;
+
+	if (!mopts.chunk_canaries || from >= end)
+		return;
+	n = end - from;
+	if (n > CHUNK_CHECK_LENGTH)
+		n = CHUNK_CHECK_LENGTH;
+	memset((char *)p + from, SOME_JUNK, n);
+}
+
 static void
 ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 {
@@ -1761,14 +1825,6 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	r = findpool(p, *argpool, &pool, &saved_function);
 
 	REALSIZE(sz, r);
-	if (pool->mmap_flag) {
-		clear = 1;
-		if (!check) {
-			argsz = sz;
-			if (sz > MALLOC_MAXCHUNK)
-				argsz -= mopts.malloc_guard;
-		}
-	}
 	if (check) {
 		if (sz <= MALLOC_MAXCHUNK) {
 			if (mopts.chunk_canaries && sz > 0) {
@@ -1792,13 +1848,24 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			    REQSIZE(r, sz), argsz);
 		}
 	}
+	if (pool->mmap_flag) {
+		/* OTTO FIX (#53): all of it, also if freezero() was told less */
+		clear = 1;
+		argsz = sz;
+		if (sz > MALLOC_MAXCHUNK)
+			argsz -= mopts.malloc_guard;
+	}
 	if (sz > MALLOC_MAXCHUNK) {
 		if (!MALLOC_MOVE_COND(sz)) {
 			if (r->p != p)
 				wrterror(pool, "bogus pointer %p", p);
-			if (mopts.chunk_canaries)	/* OTTO FIX (#18) */
+			if (mopts.chunk_canaries) {	/* OTTO FIX (#18) */
 				validate_canary(pool, p, REQSIZE(r, sz),
 				    PAGEROUND(sz - mopts.malloc_guard));
+				/* OTTO FIX (#50) */
+				hide_canary(p, REQSIZE(r, sz),
+				    PAGEROUND(sz - mopts.malloc_guard));
+			}
 		} else {
 			/* shifted towards the end */
 			if (p != MALLOC_MOVE(r->p, sz))
@@ -1820,12 +1887,12 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 	} else {
 		void *tmp;
 		u_int i;
+		uint32_t chunknum;
 
 		/* Validate and optionally canary check */
 		struct chunk_info *info = (struct chunk_info *)r->size;
 		if (B2SIZE(info->bucket) != sz)
 			wrterror(pool, "internal struct corrupt");
-		find_chunknum(pool, info, p, mopts.chunk_canaries);
 
 		if (!mopts.malloc_freecheck)		/* OTTO FIX (#2) */
 			check_delayed(pool, p, "double free");
@@ -1849,8 +1916,16 @@ ofree(struct dir_info **argpool, void *p, int clear, int check, size_t argsz)
 			}
 		}
 
+		/*
+		 * OTTO FIX (#50): after the checks for a double free, whose
+		 * canary is gone
+		 */
+		chunknum = find_chunknum(pool, info, p, mopts.chunk_canaries);
+
 		if (clear && argsz > 0)
 			explicit_bzero(p, argsz);
+		if (mopts.chunk_canaries && sz > 0)	/* OTTO FIX (#50) */
+			hide_canary(p, info->bits[info->offset + chunknum], sz);
 		junk_free(pool->malloc_junk, p, sz);
 
 		i = getrbyte(pool) & MALLOC_DELAYED_CHUNK_MASK;
@@ -1941,25 +2016,6 @@ freezero(void *ptr, size_t sz)
 	errno = saved_errno;
 }
 DEF_WEAK(freezero);
-
-/*
- * OTTO FIX (#17): a block that grows or moves in place would make its old
- * canary readable as data, and a canary that can be read can be forged
- * (it depends only on its address and the key, #16).  Overwrite it with
- * junk first: up to CHUNK_CHECK_LENGTH bytes from "from", not past "end".
- */
-static inline void
-hide_canary(void *p, size_t from, size_t end)
-{
-	size_t n;
-
-	if (!mopts.chunk_canaries || from >= end)
-		return;
-	n = end - from;
-	if (n > CHUNK_CHECK_LENGTH)
-		n = CHUNK_CHECK_LENGTH;
-	memset((char *)p + from, SOME_JUNK, n);
-}
 
 static void *
 orealloc(struct dir_info **argpool, void *p, size_t newsz)
@@ -2075,7 +2131,12 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				}
 			}
 		} else if (rnewsz < roldsz) {
-			/* shrink number of pages */
+			/*
+			 * shrink number of pages
+			 * OTTO FIX (#50): the old canary may lie among the
+			 * pages that stay, if an earlier shrink failed.
+			 */
+			hide_canary(p, datasz, roldsz - mopts.malloc_guard);
 			if (mopts.malloc_guard) {
 				char *guard = (char *)r->p + rnewsz -
 				    mopts.malloc_guard;
@@ -2083,13 +2144,22 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 				/* data until now; nothing opens it again */
 				memset(guard, 0, mopts.malloc_guard);
 				if (mprotect(guard, mopts.malloc_guard,
-				    PROT_NONE))
-					wrterror(pool, "mprotect");
+				    PROT_NONE)) {
+					/*
+					 * OTTO FIX (#49): the block keeps its
+					 * pages; record what was asked for.
+					 */
+					r->req = newsz + 1;
+					if (mopts.chunk_canaries)
+						fill_canary(p, newsz, roldsz -
+						    mopts.malloc_guard);
+					STATS_SETF(r, (*argpool)->caller);
+					ret = p;
+					goto done;
+				}
 			}
-			if (munmap((char *)r->p + rnewsz, roldsz - rnewsz))
-				wrterror(pool, "munmap %p", (char *)r->p +
-				    rnewsz);
-			STATS_SUB(pool->malloc_used, roldsz - rnewsz);
+			release(pool, (char *)r->p + rnewsz, roldsz - rnewsz,
+			    0);
 			r->size = gnewsz;
 			r->req = 0;
 			if (MALLOC_MOVE_COND(gnewsz)) {
@@ -2121,7 +2191,14 @@ orealloc(struct dir_info **argpool, void *p, size_t newsz)
 					memset((char *)p + newsz, SOME_JUNK,
 					    rnewsz - mopts.malloc_guard -
 					    newsz);
-				if (mopts.chunk_canaries)
+				/*
+				 * OTTO FIX (#50): not where the block
+				 * counts as moved, if by 0 bytes: free()
+				 * looks for no canary there, so it never
+				 * hid this one
+				 */
+				if (mopts.chunk_canaries &&
+				    !MALLOC_MOVE_COND(gnewsz))
 					fill_canary(p, newsz, PAGEROUND(newsz));
 			}
 			STATS_SETF(r, (*argpool)->caller);
@@ -2295,8 +2372,11 @@ orecallocarray(struct dir_info **argpool, void *p, size_t oldsize,
 		 * the new size, so upstream's stricter test holds.  Counting
 		 * the guard as data let a block of two pages pass with any
 		 * old size.
+		 * OTTO FIX (#49): a shrunk block may have kept its pages; the
+		 * size it was shrunk to is then recorded.
 		 */
-		if (sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
+		if (r->req != oldsize + 1 &&
+		    sz - mopts.malloc_guard != MALLOC_PAGESIZE &&
 		    (mopts.malloc_guard ?
 		    oldsize < (sz - mopts.malloc_guard) / 2 :
 		    PAGEROUND(oldsize) <= PAGEROUND(sz) / 2))
@@ -2461,13 +2541,15 @@ mapalign(struct dir_info *d, size_t alignment, size_t sz, int zero_fill)
 	if (p == MAP_FAILED)
 		return MAP_FAILED;
 	q = (char *)(((uintptr_t)p + alignment - 1) & ~(alignment - 1));
-	if (q != p) {
-		if (munmap(p, q - p))
-			wrterror(d, "munmap %p", p);
+	/* OTTO FIX (#49): fail, rather than lose the rest at every call */
+	if (q != p && unmap_refused(d, p, q - p)) {
+		release(d, p, sz + alignment, 0);
+		return MAP_FAILED;
 	}
-	if (munmap(q + sz, alignment - (q - p)))
-		wrterror(d, "munmap %p", q + sz);
-	STATS_SUB(d->malloc_used, alignment);
+	if (unmap_refused(d, q + sz, alignment - (q - p))) {
+		release(d, q, sz + alignment - (q - p), 0);
+		return MAP_FAILED;
+	}
 
 	return q;
 }
@@ -2550,18 +2632,14 @@ omemalign(struct dir_info *pool, size_t alignment, size_t sz, int zero_fill)
 	if (DO_STATS)
 		caller = pool->caller;
 #endif
-	if (insert(pool, p, sz, caller)) {
+	if ((mopts.malloc_guard &&	/* OTTO FIX (#49), see omalloc() */
+	    mprotect((char *)p + psz - mopts.malloc_guard,
+	    mopts.malloc_guard, PROT_NONE)) || insert(pool, p, sz, caller)) {
 		unmap(pool, p, psz, 0);
 		errno = ENOMEM;
 		return NULL;
 	}
-
-	if (mopts.malloc_guard) {
-		if (mprotect((char *)p + psz - mopts.malloc_guard,
-		    mopts.malloc_guard, PROT_NONE))
-			wrterror(pool, "mprotect");
-		STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
-	}
+	STATS_ADD(pool->malloc_guarded, mopts.malloc_guard);
 
 	if (pool->malloc_junk == 2) {
 		if (zero_fill)

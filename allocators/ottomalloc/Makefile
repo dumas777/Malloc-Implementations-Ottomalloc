@@ -158,11 +158,21 @@ otto_exports.map: Makefile
 otto_exports.sym: Makefile
 	for s in $(OTTO_API); do echo "_$$s"; done > $@
 
+# POSIX tools only: install(1) takes different options on different
+# systems (Solaris).  The library is renamed into place, never written over
+# the old one: programs that use it have that file mapped and would crash,
+# and a copy that fails half way leaves the old one
+# (tests/check_install.sh).
 install: all
-	install -d -m 755 $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
-	install -m 644 ottomalloc.h $(DESTDIR)$(PREFIX)/include/
-	install -m 644 libottomalloc.a $(DESTDIR)$(PREFIX)/lib/
-	install -m 755 libottomalloc.so $(DESTDIR)$(PREFIX)/lib/
+	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib
+	cp ottomalloc.h $(DESTDIR)$(PREFIX)/include/
+	chmod 644 $(DESTDIR)$(PREFIX)/include/ottomalloc.h
+	cp libottomalloc.a $(DESTDIR)$(PREFIX)/lib/
+	chmod 644 $(DESTDIR)$(PREFIX)/lib/libottomalloc.a
+	cp libottomalloc.so $(DESTDIR)$(PREFIX)/lib/libottomalloc.so.new
+	chmod 755 $(DESTDIR)$(PREFIX)/lib/libottomalloc.so.new
+	mv -f $(DESTDIR)$(PREFIX)/lib/libottomalloc.so.new \
+	    $(DESTDIR)$(PREFIX)/lib/libottomalloc.so
 
 # --- tests ---------------------------------------------------------------
 
@@ -230,9 +240,11 @@ tests/ottotest_pattern: tests/ottotest.c tests/no_core.h \
 	    $(LIBS)
 
 # As if the kernel could not refuse to replace a mapping (NetBSD):
-# growing a block in place has only an address hint.
+# growing a block in place has only an address hint.  And as if built with
+# kernel headers that do not know mseal(2) yet (OTTO FIX #48).
 tests/ottomalloc_hintonly.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_NO_NOREPLACE \
+	    -DOTTO_TEST_OLD_HEADERS \
 	    -UOTTO_HAVE_GETENTROPY -DOTTO_TEST_HOOKS -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c \
 	    -o $@
 
@@ -263,7 +275,11 @@ TESTS =		tests/ottotest tests/ottotest_pattern tests/ottotest_hintonly \
 		tests/conf_test tests/pagesize_test tests/dlclose_test \
 		tests/suid_check
 
+# short runs of make fuzz-nomem's fuzzer under these options
+TEST_NOMEM_OPTS = none G CFGSU
+
 test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
+	    tests/fuzz_ops_nomem \
 	    tests/libotto_leak.so
 	@rc=0; \
 	run() { \
@@ -301,6 +317,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	    check_exports_leak || rc=1; \
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
+	sh tests/check_install.sh "$(MAKE)" || rc=1; \
 	sh tests/check_branch.sh libottomalloc.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
@@ -329,9 +346,19 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	    "(tests/log-static-link.txt)"; fi; \
 	$(MAKE) tests/fuzz_ops >/dev/null 2>&1 || \
 	    echo "replay: no sanitizer runtime to link tests/fuzz_ops with"; \
+	for o in $(TEST_NOMEM_OPTS); do \
+	    [ $$o = none ] && v= || v=$$o; \
+	    if OTTO_MALLOC_OPTIONS=$$v ./tests/fuzz_ops_nomem -j 2 -t 2 \
+	        -o tests/fuzz-crash-nomem-$$o.bin \
+	        >tests/log-nomem-$$o.txt 2>&1; \
+	    then printf '%-24s ok\n' fuzz_ops_nomem_$$o; \
+	    else printf '%-24s FAIL (tests/log-nomem-%s.txt)\n' \
+	        fuzz_ops_nomem_$$o $$o; rc=1; fi; \
+	done; \
 	sh tests/replay.sh tests/fuzz_ops tests/fuzz_ops_plain || rc=1; \
 	sh tests/check_noconf.sh tests/ottotest tests/ottotest_pattern \
 	    tests/ottotest_hintonly tests/fuzz_ops tests/fuzz_ops_plain \
+	    tests/fuzz_ops_nomem \
 	    tests/static_test || rc=1; \
 	exit $$rc
 
@@ -342,6 +369,9 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 #   make fuzz-libfuzzer CC=clang      coverage-guided, needs libFuzzer;
 #                             FUZZ_M_SECS with the default options, then
 #                             FUZZ_SECS under m (see the target)
+#   make fuzz-nomem           make fuzz with mmap(), mprotect() and munmap()
+#                             failing now and then, as they do when memory
+#                             or the kernel's limit on mappings runs out
 #   make tsan                 the threaded driver under ThreadSanitizer,
 #                             split as make fuzz-libfuzzer is
 #
@@ -373,12 +403,34 @@ tests/fuzz_ops_plain: tests/fuzz_ops.c tests/ottomalloc_hooks.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/fuzz_ops.c tests/ottomalloc_hooks.o \
 	    $(LIBS)
 
-fuzz: tests/fuzz_ops
-	@sh tests/check_noconf.sh tests/fuzz_ops
+# The same with mmap(), mprotect() and munmap() failing now and then, as
+# they do when memory or the kernel's limit on mappings runs out (OTTO FIX
+# #49): make fuzz-nomem.  From obsdmalloc.
+tests/ottomalloc_nomem.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_TEST_HOOKS \
+	    -DOTTO_TEST_NOMEM -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+tests/ottomalloc_nomem_san.o: $(SRCS)
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) -DOTTO_TEST_HOOKS \
+	    -DOTTO_TEST_NOMEM -U_FORTIFY_SOURCE \
+	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -c ottomalloc.c -o $@
+tests/fuzz_ops_nomem: tests/fuzz_ops.c tests/ottomalloc_nomem.o
+	$(CC) $(CFLAGS) -Wall -DOTTO_NOMEM -o $@ tests/fuzz_ops.c \
+	    tests/ottomalloc_nomem.o $(LIBS)
+tests/fuzz_ops_nomem_san: tests/fuzz_ops.c tests/ottomalloc_nomem_san.o
+	$(CC) -O1 -g $(SAN) -Wall -DOTTO_NOMEM -o $@ tests/fuzz_ops.c \
+	    tests/ottomalloc_nomem_san.o $(LIBS)
+
+fuzz-nomem:
+	$(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_nomem_san
+
+FUZZ_PROG =	tests/fuzz_ops
+
+fuzz: $(FUZZ_PROG)
+	@sh tests/check_noconf.sh $(FUZZ_PROG)
 	@rc=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
 	    for j in 1 4; do \
-	        OTTO_MALLOC_OPTIONS="$$v" ./tests/fuzz_ops -j $$j \
+	        OTTO_MALLOC_OPTIONS="$$v" ./$(FUZZ_PROG) -j $$j \
 	            -t $(FUZZ_SECS) -o "tests/fuzz-crash-$$o-j$$j.bin" \
 	            || { echo "FAILED: options '$$v', $$j thread(s)"; rc=1; }; \
 	    done; \
@@ -423,13 +475,22 @@ fuzz-libfuzzer: tests/fuzz_ops_libfuzzer
 clean:
 	rm -f ottomalloc.o libottomalloc.a libottomalloc.so \
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
-	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan tests/log-*.txt tests/static_test \
+	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
+	    tests/fuzz_ops_nomem tests/fuzz_ops_nomem_san tests/ottomalloc_nomem.o \
+	    tests/ottomalloc_nomem_san.o tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
 	    otto_hurdprobe.out \
 	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
 	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
 	    tests/entry_marks \
 	    $(TESTS) tests/suid $(TEST_CONF)
+	rm -f tests/install-tmp/in-use tests/install-tmp/log \
+	    tests/install-tmp/bin/cp tests/install-tmp/bin/install \
+	    tests/install-tmp/p/lib/libottomalloc.* \
+	    tests/install-tmp/p/include/ottomalloc.h
+	for d in tests/install-tmp/bin tests/install-tmp/p/include \
+	    tests/install-tmp/p/lib tests/install-tmp/p tests/install-tmp; do \
+	    if [ -d $$d ]; then rmdir $$d; fi; done
 
 gnu-test:
 	$(MAKE) clean
@@ -440,4 +501,5 @@ llvm-test:
 	$(MAKE) test CC=clang AR=llvm-ar NM=llvm-nm \
 	    LDFLAGS="$(LDFLAGS) -fuse-ld=lld"
 
-.PHONY: all test clean install gnu-test llvm-test fuzz fuzz-libfuzzer tsan
+.PHONY: all test clean install gnu-test llvm-test fuzz fuzz-nomem \
+	fuzz-libfuzzer tsan

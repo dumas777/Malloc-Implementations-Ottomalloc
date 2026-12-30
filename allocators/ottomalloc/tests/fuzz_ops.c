@@ -15,11 +15,19 @@
  * Any violation calls abort().  So does ottomalloc itself if it detects
  * corruption, which a correct program must never trigger.
  *
- * Builds two ways:
+ * Builds three ways:
  *   clang -fsanitize=fuzzer,...   libFuzzer drives LLVMFuzzerTestOneInput
  *   cc (no -DOTTO_LIBFUZZER)      built-in driver, see usage()
+ *   -DOTTO_NOMEM                  with the library built as ottomalloc_nomem:
+ *                                 its mmap(), mprotect() and munmap() fail
+ *                                 now and then.  Allocations may then fail
+ *                                 too, but only with ENOMEM, and a failed
+ *                                 realloc must leave the block as it was
  * Options come from OTTO_MALLOC_OPTIONS, as for any program.
  */
+#ifndef _REENTRANT
+#define _REENTRANT		/* illumos: an errno for each thread */
+#endif
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -56,6 +64,57 @@ die(const char *what, size_t n)
 	abort();
 }
 
+#ifdef OTTO_NOMEM
+/*
+ * Which of the library's mapping calls fail in this thread: see
+ * nomem_start().  Off outside the inputs, so that the library's own start
+ * and the driver never see it.
+ */
+static _Thread_local int nomem_on;
+static _Thread_local int nomem_kinds;
+static _Thread_local unsigned nomem_rate;
+static _Thread_local uint64_t nomem_state;
+static _Atomic long nomem_calls;
+static _Atomic long nomem_failed;	/* allocations that did */
+
+int	nomem_fail(int);
+
+int
+nomem_fail(int kind)
+{
+	if (!nomem_on || !(nomem_kinds & kind))
+		return 0;
+	nomem_state ^= nomem_state << 13;
+	nomem_state ^= nomem_state >> 7;
+	nomem_state ^= nomem_state << 17;
+	if ((nomem_state >> 20) % nomem_rate != 0)
+		return 0;
+	nomem_calls++;
+	errno = ENOMEM;
+	return 1;
+}
+
+/* Chosen by the input alone, so that a saved one fails the same calls. */
+static void
+nomem_start(const uint8_t *data, size_t len)
+{
+	static const unsigned rates[] = { 1, 2, 8, 64, 512 };
+	uint64_t h = 0x9e3779b97f4a7c15ull;
+	size_t i;
+
+	for (i = 0; i < len && i < 64; i++)
+		h = (h ^ data[i]) * 0x100000001b3ull;
+	nomem_state = h | 1;
+	nomem_kinds = 1 + (h >> 8) % 7;		/* any mix of the three */
+	nomem_rate = rates[(h >> 16) % 5];
+	nomem_on = 1;
+}
+#define nomem_count()	((void)nomem_failed++)
+#else
+#define nomem_on	0
+#define nomem_count()	((void)0)
+#endif
+
 static unsigned
 get8(struct input *in)
 {
@@ -87,8 +146,10 @@ getsize(struct input *in)
 	switch (c & 7) {
 	case 0: case 1: case 2:
 		return get8(in) % 65;
-	case 3: case 4:
+	case 3:
 		return get16(in) % 4097;
+	case 4:		/* up to a page: those over half of one are special */
+		return get16(in) % ((size_t)sysconf(_SC_PAGESIZE) + 1);
 	case 5:
 		return get16(in) * 4 + get8(in) % 16;
 	case 6:
@@ -199,11 +260,42 @@ check_zero(const struct slot *s, size_t from)
 			die("not zeroed", i);
 }
 
+/* Did a new allocation fail, as it may?  Then the slot is empty. */
+static int
+failed(struct slot *s)
+{
+	if (!nomem_on || s->p != NULL)
+		return 0;
+	if (errno != ENOMEM)
+		die("allocation failed without ENOMEM", errno);
+	s->size = 0;
+	nomem_count();
+	return 1;
+}
+
+/* Did a resize fail, as it may?  Then the old block is still there. */
+static int
+kept(struct slot *s, const struct slot *old)
+{
+	if (!nomem_on || s->p != NULL)
+		return 0;
+	if (errno != ENOMEM)
+		die("realloc failed without ENOMEM", errno);
+	*s = *old;
+	verify(s, s->size);
+	nomem_count();
+	return 1;
+}
+
 static void
 release(struct slot *s)
 {
 	verify(s, s->size);
+	if (nomem_on)
+		errno = 0;
 	otto_free(s->p);
+	if (nomem_on && errno != 0)
+		die("free changed errno", errno);
 	s->p = NULL;
 	s->size = 0;
 }
@@ -214,6 +306,7 @@ step(struct input *in)
 	struct slot *s = &slots[get8(in) % SLOTS];
 	unsigned op = get8(in) % 16, seed = get8(in);
 	size_t n, m, align, old;
+	const struct slot was = *s;
 
 	verify(s, s->size);
 	switch (op) {
@@ -222,6 +315,8 @@ step(struct input *in)
 		release(s);
 		s->size = getsize(in);
 		s->p = otto_malloc(s->size);
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		fill(s, seed);
 		break;
@@ -231,6 +326,8 @@ step(struct input *in)
 		m = getsize(in) / n;
 		s->size = n * m;
 		s->p = otto_calloc(n, m);
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		check_zero(s, 0);
 		fill(s, seed);
@@ -240,6 +337,8 @@ step(struct input *in)
 		old = s->size;
 		n = getsize(in);
 		s->p = otto_realloc(s->p, n);
+		if (kept(s, &was))
+			break;
 		s->size = n;
 		check_new(s, 0);
 		verify(s, old);		/* prefix kept */
@@ -255,10 +354,13 @@ step(struct input *in)
 		{
 			void *p = NULL;
 
-			if (otto_posix_memalign(&p, align, s->size) != 0)
+			errno = otto_posix_memalign(&p, align, s->size);
+			if (errno != 0 && !nomem_on)
 				die("posix_memalign failed", align);
-			s->p = p;
+			s->p = errno != 0 ? NULL : p;
 		}
+		if (failed(s))
+			break;
 		check_new(s, align);
 		fill(s, seed);
 		break;
@@ -267,6 +369,8 @@ step(struct input *in)
 		align = (size_t)1 << (get8(in) % 16);
 		s->size = getsize(in);	/* any size: OTTO FIX (#9) */
 		s->p = otto_aligned_alloc(align, s->size);
+		if (failed(s))
+			break;
 		check_new(s, align);
 		fill(s, seed);
 		break;
@@ -274,6 +378,8 @@ step(struct input *in)
 		old = s->size;
 		n = getsize(in);
 		s->p = otto_recallocarray(s->p, old, n, 1);
+		if (kept(s, &was))
+			break;
 		s->size = n;
 		check_new(s, 0);
 		verify(s, old);
@@ -298,6 +404,8 @@ step(struct input *in)
 			if (s->p != NULL)
 				check_zero(s, 0);
 		}
+		if (failed(s))
+			break;
 		check_new(s, 0);
 		fill(s, seed);
 		break;
@@ -351,6 +459,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	struct input in = { data, len, 0 };
 	size_t i;
 
+#ifdef OTTO_NOMEM
+	nomem_start(data, len);
+#endif
 	while (more(&in))
 		step(&in);
 	for (i = 0; i < SLOTS; i++)
@@ -363,6 +474,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t len)
 	 */
 	for (i = 0; i < SHARED; i++)
 		release(&shared[i]);
+#endif
+#ifdef OTTO_NOMEM
+	nomem_on = 0;
 #endif
 	return 0;
 }
@@ -487,6 +601,8 @@ main(int argc, char *argv[])
 	    (unsigned long long)job.seed, threads,
 	    getenv("OTTO_MALLOC_OPTIONS") ? getenv("OTTO_MALLOC_OPTIONS") : "");
 	fflush(stdout);
+	/* the library sets itself up now: without memory for that it aborts */
+	otto_free(otto_malloc(1));
 	{
 		struct job jobs[64];
 
@@ -498,6 +614,10 @@ main(int argc, char *argv[])
 		for (i = 0; i < threads; i++)
 			pthread_join(t[i], NULL);
 	}
+#ifdef OTTO_NOMEM
+	printf("fuzz_ops: %ld mapping calls made to fail, %ld allocations "
+	    "failed\n", (long)nomem_calls, (long)nomem_failed);
+#endif
 	printf("fuzz_ops: done, no failures\n");
 	return 0;
 }

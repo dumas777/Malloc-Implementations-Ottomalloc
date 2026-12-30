@@ -13,6 +13,8 @@
 /tests/fuzz_ops_plain
 /tests/fuzz_ops_libfuzzer
 /tests/fuzz_ops_tsan
+/tests/fuzz_ops_nomem
+/tests/fuzz_ops_nomem_san
 /tests/ottotest_pattern
 /tests/ottotest_hintonly
 /tests/corpus/
@@ -25,6 +27,7 @@ crash-*
 /tests/static_test
 /otto_probe_static.out
 /tests/log-*.txt
+/tests/install-tmp/
 /otto_ldprobe.o
 /otto_ldprobe.out
 /otto_entprobe.out

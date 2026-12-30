@@ -44,6 +44,27 @@
 #if defined(__linux__)
 #include <sys/syscall.h>	/* SYS_mseal */
 #endif
+#ifdef OTTO_TEST_OLD_HEADERS	/* a test build: as with older ones */
+#undef SYS_mseal
+#undef __NR_mseal
+#endif
+/*
+ * OTTO FIX (#48): the headers' age decided whether a build could seal, not
+ * the kernel it runs on.  A kernel without the call answers ENOSYS, which
+ * otto_mimmutable() accepts.  The number is the same on every architecture
+ * but Alpha, MIPS and x32: there sealing still needs headers that have it.
+ * From obsdmalloc (OBM FIX #37).
+ */
+#if defined(__linux__) && !defined(SYS_mseal)
+#if defined(__NR_mseal)
+#define SYS_mseal	__NR_mseal
+#elif !defined(__alpha__) && !defined(__mips__) && \
+    !(defined(__x86_64__) && defined(__ILP32__))
+#define SYS_mseal	462
+#else
+#pragma message("ottomalloc: no SYS_mseal in the kernel headers: this build cannot seal its memory")
+#endif
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -215,9 +236,10 @@ otto_explicit_bzero(void *p, size_t n)
 #ifdef OTTO_TEST_HOOKS
 /*
  * Test hook: the next n mappings succeed and the ones after them fail
- * (n < 0: none does), and every mprotect() in malloc.c fails (noprot = 1)
- * or not (0), with ENOMEM, as when memory or the number of mappings runs
- * out.
+ * (n < 0: none does), and every mprotect() (noprot & 1) and every munmap()
+ * (noprot & 2) in malloc.c fails or not, with ENOMEM, as when memory or the
+ * number of mappings runs out.  With noprot & 4 the mappings that fail do so
+ * with EAGAIN, as Linux says when no more memory may be locked.
  */
 void	otto_test_nomem(long, int);
 
@@ -231,16 +253,41 @@ otto_test_nomem(long n, int noprot)
 	otto_noprot = noprot;
 }
 
+/*
+ * For make fuzz-nomem (tests/fuzz_ops.c): should this call fail, with errno
+ * set?  1 is mmap(), 2 mprotect(), 4 munmap().
+ */
+#ifdef OTTO_TEST_NOMEM
+int	nomem_fail(int);
+#else
+#define nomem_fail(kind)	0
+#endif
+
 static int
 otto_test_mprotect(void *p, size_t len, int prot)
 {
-	if (otto_noprot) {
+	if (nomem_fail(2))
+		return -1;
+	if (otto_noprot & 1) {
 		errno = ENOMEM;
 		return -1;
 	}
 	return mprotect(p, len, prot);
 }
 #define mprotect(p, len, prot)	otto_test_mprotect((p), (len), (prot))
+
+static int
+otto_test_munmap(void *p, size_t len)
+{
+	if (nomem_fail(4))
+		return -1;
+	if (otto_noprot & 2) {
+		errno = ENOMEM;
+		return -1;
+	}
+	return munmap(p, len);
+}
+#define munmap(p, len)		otto_test_munmap((p), (len))
 #endif /* OTTO_TEST_HOOKS */
 
 /*
@@ -265,8 +312,10 @@ otto_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 	int f = flags;
 
 #ifdef OTTO_TEST_HOOKS
+	if (nomem_fail(1))
+		return MAP_FAILED;
 	if (otto_mmaps_left == 0) {
-		errno = ENOMEM;
+		errno = (otto_noprot & 4) ? EAGAIN : ENOMEM;
 		return MAP_FAILED;
 	}
 	if (otto_mmaps_left > 0)
@@ -616,6 +665,7 @@ otto_arc4random_uniform(uint32_t upper_bound)
 #undef dprintf
 #undef vdprintf
 #undef mprotect
+#undef munmap
 
 /*
  * OTTO FIX (#23), option M (on by default, except on GNU/Hurd and NetBSD:
@@ -932,6 +982,9 @@ otto_randmap(size_t len, int prot, int flags, int fd, off_t off)
  * refusal nothing more is tried, and a fork child never seals
  * (otto_seal_off): a sandbox set up after startup may kill a process on
  * an unknown system call, and a child that sets up the pools first would.
+ * For the same reason a program that installs such a sandbox itself must
+ * allocate once before it does: the pools are set up, and sealed, by the
+ * first allocation.
  */
 static uintptr_t otto_sealed_block;	/* for the tests */
 static size_t otto_sealed_block_len;
@@ -1188,7 +1241,10 @@ otto_conf_unreadable(int err)
 
 /*
  * sysctl(vm.malloc_conf) replacement: the first line of OTTO_MALLOC_CONF,
- * truncated to fit.  Returns 0 on success, -1 if there is no such file.
+ * at most OTTO_CONF_LETTERS of it, in a buffer with room for one more.
+ * Returns 0 on success, -1 if there is no such file.
+ * OTTO FIX (#51): a file that is not trusted, and what is left of a line
+ * that is too long, were dropped without a word.
  */
 int
 otto_read_conf(char *buf, size_t *lenp)
@@ -1215,11 +1271,17 @@ otto_read_conf(char *buf, size_t *lenp)
 	 * OTTO FIX (#20): ... and only one owned by root or by this
 	 * program's effective user, not writable by group or others:
 	 * otherwise any local user could weaken every program, setuid
-	 * ones included.
+	 * ones included.  In a user namespace that does not map root,
+	 * root's files belong to the "nobody" ID, like those of every other
+	 * unmapped user: not to be trusted either.
 	 */
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
 	    (st.st_uid != 0 && st.st_uid != geteuid()) ||
 	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+		otto_dprintf(STDERR_FILENO, "%s: %s is not a regular file "
+		    "that belongs to root or this user and that only its "
+		    "owner can write to; its options are not in effect\n",
+		    otto_progname(), OTTO_MALLOC_CONF);
 		close(fd);
 		return -1;
 	}
@@ -1233,6 +1295,12 @@ otto_read_conf(char *buf, size_t *lenp)
 		return -1;
 	buf[n] = '\0';
 	buf[strcspn(buf, "\r\n")] = '\0';
+	if (strlen(buf) > OTTO_CONF_LETTERS) {
+		buf[OTTO_CONF_LETTERS] = '\0';
+		otto_dprintf(STDERR_FILENO, "%s: %s: the line is too long; "
+		    "only its first %d options are in effect\n",
+		    otto_progname(), OTTO_MALLOC_CONF, OTTO_CONF_LETTERS);
+	}
 	*lenp = strlen(buf) + 1;
 	return 0;
 }

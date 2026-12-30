@@ -27,15 +27,22 @@
 static int failures;
 static const char *self;
 static const char *child_env;	/* OTTO_MALLOC_OPTIONS for the child */
-static const char FIFO[] = "";	/* marker: make the file a FIFO */
-static const char LOOP[] = "";	/* marker: a symbolic link to itself */
+/*
+ * Markers, told apart by address.  Never "": clang gave that array the
+ * address of the literal "", so conf_empty tested the FIFO once more.
+ */
+static const char FIFO[] = "(make the file a FIFO)";
+static const char LOOP[] = "(a symbolic link to itself)";
 #define PERM_NONE	((mode_t)-1)	/* perm: mode 0 */
 
 /*
- * What the library says when the file is there but cannot be read: only
- * then (a missing file is the normal case, and says nothing).
+ * What the library says when the file is there but cannot be read or is not
+ * to be trusted, and when its line is too long: only then (a missing file
+ * is the normal case, and says nothing).
  */
 #define WARNING	"its options are not in effect"
+#define CUT	"only its first 64 options are in effect"
+static int expect_cut;		/* the next file's line is too long */
 
 /*
  * A child still running after this long is stuck at startup.  The parent
@@ -60,7 +67,8 @@ check_perm(const char *name, const char *conf, int expect_abort,
 	pid_t pid;
 
 	unlink(OTTO_MALLOC_CONF);
-	expect_warn = conf == LOOP || perm == PERM_NONE;
+	expect_warn = conf == LOOP || conf == FIFO || perm == PERM_NONE ||
+	    (perm & (S_IWGRP | S_IWOTH)) != 0;
 	if (conf == LOOP) {
 		/* a link to itself: open() fails with ELOOP, even for root */
 		const char *base = strrchr(OTTO_MALLOC_CONF, '/');
@@ -134,8 +142,14 @@ check_perm(const char *name, const char *conf, int expect_abort,
 	err[len] = '\0';
 	waitpid(pid, &status, 0);
 	aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
-	/* warned exactly when the file is there but cannot be read */
+	/* warned exactly when options are left out, and of the right thing */
 	warned = strstr(err, WARNING) != NULL;
+	if ((strstr(err, CUT) != NULL) != expect_cut) {
+		printf("%-24s FAIL\n    %s warning about the length; "
+		    "stderr: %s\n", name, expect_cut ? "no" : "unexpected", err);
+		failures++;
+		return;
+	}
 	if (stuck) {
 		printf("%-24s FAIL\n    stuck at startup: killed after %d s\n",
 		    name, STUCK_SECS);
@@ -199,16 +213,24 @@ main(int argc, char *argv[])
 	check("conf_only_first_line", "J\nX\n", 0);
 	/* the README's example form: several letters, no prefix */
 	check("conf_several_options", "CGJX\n", 1);
-	/* longer than the internal buffer: truncated, never overflowed */
+	/* more than OpenBSD's 15: those at the end were lost (OTTO FIX #51) */
+	check("conf_20_letters", ">>>>>>>>+++++++CFGJX\n", 1);
+	check("conf_64_letters", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	    "xxxxxxxxxxxxxxxxxxxxxxxX\n# a comment\n", 1);
+	/* longer than that: truncated, with a warning, never overflowed */
+	expect_cut = 1;
+	check("conf_65_letters", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	    "xxxxxxxxxxxxxxxxxxxxxxxxX\n", 0);
 	check("conf_long_line", "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 	    "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n", 1);
+	expect_cut = 0;
 	check("conf_empty", "", 0);
 	/* OTTO FIX (#4): a FIFO must not hang every program at startup */
 	check("conf_fifo_ignored", FIFO, 0);
 	/*
 	 * A file that others can write to must be ignored: any local user
 	 * could otherwise weaken every program, setuid ones included.
-	 * Found in obsdmalloc.
+	 * Found in obsdmalloc.  Not silently (OTTO FIX #51).
 	 */
 	check_perm("conf_writable_ignored", "X\n", 0, "child", 0666);
 	check_perm("conf_group_writable_ignored", "X\n", 0, "child", 0620);

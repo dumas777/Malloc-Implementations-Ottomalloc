@@ -13,6 +13,13 @@
 #define CTL_VM			2
 #define VM_MALLOC_CONF		12
 
+/*
+ * The most option letters the file can hold.  OpenBSD's buffer has room for
+ * 15 (OTTO FIX #51); malloc.c's now takes one more than may be used, which
+ * shows that the line is longer.
+ */
+#define OTTO_CONF_LETTERS	64
+
 int	otto_read_conf(char *, size_t *);
 
 #define sysctl(mib, n, old, oldlenp, new, newlen)			\
