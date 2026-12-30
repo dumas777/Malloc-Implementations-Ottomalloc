@@ -6151,7 +6151,7 @@ forks_and_waits(int sig)
 	if (pid < 0 || waitpid(pid, &status, 0) != pid ||
 	    !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT)
 		_exit(7);
-	dprintf(moments_to, "x");
+	(void)!write(moments_to, "x", 1);
 }
 
 static void
@@ -6179,7 +6179,7 @@ t_fork_in_exit(void)
 		if (status != 0 && fork_itself("alone") == RUNS_NO_HANDLERS)
 			skip(NO_HANDLERS);
 		CHECK(status == 0);
-		dprintf(fds[1], ".");
+		(void)!write(fds[1], ".", 1);
 		CHECK(read(fds[0], x, 1) == 1);
 		if (x[0] == '.')
 			break;			/* no such moment */
