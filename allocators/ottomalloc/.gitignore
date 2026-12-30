@@ -36,6 +36,7 @@ crash-*
 /otto_entprobe.out
 otto_hurdprobe.out
 otto_sendprobe.out
+otto_sigwaitprobe.out
 /otto_exports.map
 /otto_ldprobe.map
 /otto_exports.sym

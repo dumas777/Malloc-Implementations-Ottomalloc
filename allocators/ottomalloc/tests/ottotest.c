@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -88,6 +89,8 @@ void	otto_test_on_sleep(void (*)(void));
 void	otto_test_refuse_signals(int, int);
 void	otto_test_no_abort(int);
 void	otto_test_refuse_mask(void);	/* one pthread_sigmask() fails */
+void	otto_test_slow_raise(void);	/* 100 ms before each */
+void	otto_test_no_sigtimedwait(void);
 /*
  * Random bytes, as malloc.c gets them; f runs once, as a signal handler may,
  * while this thread takes some that the kernel gave (fork children only); and
@@ -6339,10 +6342,12 @@ t_abort_no_signals(void)
  */
 enum error_in { PLAIN, CAUGHT, BLOCKED, IGNORED, HANDLER_FAILS, OWN_ABORT,
 	OWN_CRASH, OWN_CRASH_NO_MASK, FULL_PIPE, FULL_STDERR,
-	FULL_STDERR_SIGNALS, FULL_STDERR_NO_MASK, FULL_STDERR_JUMPS,
-	FULL_STDERR_JUMPS_BLOCKED, FULL_STDERR_JUMPS_IGNORED,
-	FULL_STDERR_JUMPS_CAUGHT, FULL_STDERR_JUMPS_FULL_MASK, READER_GONE,
-	READER_GONE_JUMPS, STREAM_LOCKED, IN_FORK, IN_FORK_CAUGHT, ERRORS_IN };
+	FULL_STDERR_SIGNALS, FULL_STDERR_NO_MASK, FULL_STDERR_HEARTBEAT,
+	FULL_SOCKET, FULL_STDERR_JUMPS, FULL_STDERR_JUMPS_BLOCKED,
+	FULL_STDERR_JUMPS_IGNORED, FULL_STDERR_JUMPS_CAUGHT,
+	FULL_STDERR_JUMPS_FULL_MASK, READER_GONE, READER_GONE_JUMPS,
+	READER_GONE_THREADS, STREAM_LOCKED, IN_FORK, IN_FORK_CAUGHT,
+	ERRORS_IN };
 #define JUMPS(w)	((w) >= FULL_STDERR_JUMPS && \
 			(w) <= FULL_STDERR_JUMPS_FULL_MASK)
 static const char *const error_in_name[] = { "a plain program",
@@ -6356,6 +6361,9 @@ static const char *const error_in_name[] = { "a plain program",
 	"one whose stderr is a full pipe, with signals all the time",
 	"one whose stderr is a full pipe, with signals all the time that it "
 	"may not block",
+	"one whose stderr is a full pipe, whose handler for SIGABRT hangs, and "
+	"whose timer ends it then",
+	"one whose stderr is a full socket",
 	"one whose stderr is a full pipe, and a signal handler jumps out",
 	"one that blocks SIGABRT, whose stderr is a full pipe, and a signal "
 	"handler jumps out",
@@ -6368,6 +6376,7 @@ static const char *const error_in_name[] = { "a plain program",
 	"one whose stderr nobody reads any more",
 	"one whose stderr nobody reads any more, and its handler for SIGPIPE "
 	"jumps out",
+	"one with two threads whose stderr nobody reads any more",
 	"one whose other thread has locked a stream",
 	"a fork handler", "a fork handler, and the program catches SIGABRT" };
 static int abort_seen[2];		/* a pipe: the handler ran */
@@ -6433,6 +6442,92 @@ jumps_out(int sig)
 		(void)setitimer(ITIMER_REAL, &again, NULL);
 	else
 		siglongjmp(out_of_error, 1);
+}
+
+static volatile sig_atomic_t hanging;
+
+static void
+hangs(int sig)
+{
+	(void)sig;
+	hanging = 1;
+	for (;;)
+		pause();
+}
+
+/* a watchdog: the handler of an interval timer */
+static void
+heartbeat(int sig)
+{
+	sigset_t set;
+
+	(void)sig;
+	if (!hanging)
+		return;
+	signal(SIGABRT, SIG_DFL);
+	sigemptyset(&set);
+	sigaddset(&set, SIGABRT);
+	(void)pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+	(void)raise(SIGABRT);
+}
+
+static void *
+only_waits(void *arg)
+{
+	*(volatile char *)arg = 1;
+	for (;;)
+		pause();
+	return arg;
+}
+
+/*
+ * A full socket.  On Linux a TCP one that has something in its error queue
+ * (here: when data was sent): poll() then says POLLERR for good, and a write()
+ * would wait.
+ */
+static int
+full_socket(void)
+{
+#ifdef OTTO_HAVE_SEND
+	static char block[4096];
+	int fds[2], i;
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+#ifdef SO_TIMESTAMPING
+	{
+		struct sockaddr_in to;
+		socklen_t n = sizeof(to);
+		int in = socket(AF_INET, SOCK_STREAM, 0);
+		int out = socket(AF_INET, SOCK_STREAM, 0);
+		int when = 1 << 1 | 1 << 4 | 1 << 11;	/* TX_SOFTWARE, */
+						/* SOFTWARE, OPT_TSONLY */
+
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (in != -1 && out != -1 &&
+		    bind(in, (struct sockaddr *)&to, n) == 0 &&
+		    listen(in, 1) == 0 &&
+		    getsockname(in, (struct sockaddr *)&to, &n) == 0 &&
+		    connect(out, (struct sockaddr *)&to, n) == 0 &&
+		    setsockopt(out, SOL_SOCKET, SO_TIMESTAMPING, &when,
+		    sizeof(when)) == 0)
+			fds[1] = out;
+	}
+#endif
+	CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+	for (i = 0; i < 10; i++) {	/* its buffer grows meanwhile */
+		while (write(fds[1], block, sizeof(block)) > 0)
+			;
+		while (write(fds[1], block, 1) > 0)
+			;
+		usleep(20000);
+	}
+	CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+	return fds[1];
+#else				/* sockets need a library here */
+	return open("/dev/null", O_WRONLY);
+#endif
 }
 
 static void *
@@ -6535,16 +6630,27 @@ error_in(enum error_in where)
 		(void)raise(where == OWN_ABORT ? SIGABRT : SIGSEGV);
 		_exit(4);
 	}
-	if (where == READER_GONE || where == READER_GONE_JUMPS) {
+	if (where == READER_GONE || where == READER_GONE_JUMPS ||
+	    where == READER_GONE_THREADS) {
 		CHECK(pipe(fds) == 0 && close(fds[0]) == 0);
 		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
-		signal(SIGPIPE, where == READER_GONE ? SIG_DFL : jumps_out);
+		signal(SIGPIPE, where == READER_GONE_JUMPS ? jumps_out :
+		    SIG_DFL);
 		if (where == READER_GONE_JUMPS)
 			signal(SIGABRT, notes_abort);
 	}
+	if (where == READER_GONE_THREADS) {	/* SIGPIPE to the process? */
+		otto_test_slow_raise();
+		CHECK(pthread_create(&t, NULL, only_waits, (void *)&locked) ==
+		    0);
+		while (!locked)
+			usleep(1000);
+	}
+	if (where == FULL_SOCKET)
+		CHECK(dup2(full_socket(), STDERR_FILENO) == STDERR_FILENO);
 	if (where == FULL_PIPE || where == FULL_STDERR ||
 	    where == FULL_STDERR_SIGNALS || where == FULL_STDERR_NO_MASK ||
-	    JUMPS(where)) {
+	    where == FULL_STDERR_HEARTBEAT || JUMPS(where)) {
 		CHECK(pipe(fds) == 0);
 		CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
 		while (write(fds[1], block, sizeof(block)) > 0)
@@ -6587,6 +6693,14 @@ error_in(enum error_in where)
 			   for SIGABRT runs with the others open */
 			if (where == FULL_STDERR_JUMPS_CAUGHT)
 				every.it_interval.tv_usec = 0;
+			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
+		}
+		if (where == FULL_STDERR_HEARTBEAT) {
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = heartbeat;
+			CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+			signal(SIGABRT, hangs);
+			every.it_interval.tv_usec = 30000;
 			CHECK(setitimer(ITIMER_REAL, &every, NULL) == 0);
 		}
 		if (where == FULL_STDERR_NO_MASK)	/* as a sandbox may */
@@ -6679,6 +6793,40 @@ fill_fd(int fd, size_t most)
 	while (n < most && (r = write(fd, block, sizeof(block))) > 0)
 		n += (size_t)r;
 	return (int)n;
+}
+
+/* does send(2) wait for room in a full local socket, whatever the flags? */
+static int
+send_waits(void)
+{
+#ifdef OTTO_HAVE_SEND
+	int fds[2], status, flags = MSG_DONTWAIT;
+	pid_t pid;
+
+#ifdef MSG_NBIO
+	flags |= MSG_NBIO;
+#endif
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	CHECK(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+	(void)fill_fd(fds[1], (size_t)-1);
+	while (write(fds[1], "", 1) > 0)
+		;
+	CHECK(fcntl(fds[1], F_SETFL, 0) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		signal(SIGALRM, SIG_DFL);
+		alarm(2);
+		(void)!send(fds[1], "x", 1, flags);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	close(fds[0]);
+	close(fds[1]);
+	return !WIFEXITED(status);
+#else
+	return 0;
+#endif
 }
 
 /* returns 1 if the message arrived, 0 if not, -1 if there is no such stderr */
@@ -6791,6 +6939,14 @@ t_error_message_arrives(void)
 			    message_to_name[i]);
 			continue;
 		}
+		if (r == 0 && i == SOCKET && WIFSIGNALED(status) &&
+		    WTERMSIG(status) == SIGABRT && send_waits()) {
+			fprintf(stderr, "%s: the message was lost, as it may "
+			    "be here: poll() can say that there is no room, "
+			    "and send() waits for it whatever the flags\n",
+			    message_to_name[i]);
+			continue;
+		}
 		if (r == 0 || !WIFSIGNALED(status) ||
 		    WTERMSIG(status) != SIGABRT) {
 			fprintf(stderr, "the message to %s %s, status %#x\n",
@@ -6845,6 +7001,75 @@ static void
 t_error_without_abort(void)
 {
 	errors_end_program(1, ~0U);
+}
+
+/*
+ * Without sigtimedwait() (Darwin, OpenBSD).  Not with the timer: on Linux it
+ * does not go on then, which cannot be helped there.
+ */
+static void
+t_error_no_sigtimedwait(void)
+{
+	otto_test_no_sigtimedwait();
+	errors_end_program(1, ~(1U << FULL_STDERR_HEARTBEAT));
+}
+
+static void *
+makes_error_thread(void *arg)
+{
+	makes_error();
+	return arg;
+}
+
+static void *
+spins(void *arg)
+{
+	for (;;)
+		__asm__ volatile("");
+	return arg;
+}
+
+/*
+ * A sandbox may refuse a signal to one thread and allow it to the process.
+ * With the error in a second thread, the system gives SIGABRT to the first one,
+ * perhaps, and SIGKILL must not come before that thread has taken it.  A crash
+ * that leaves no core file, and looks as if somebody had killed the program, is
+ * hard to explain.  With more busy threads than processors, the first one may
+ * have to wait.
+ */
+static void
+t_abort_refused_thread(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	int i, status, killed = 0;
+	sigset_t set, was;
+	pid_t pid;
+	pthread_t t;
+
+	n = n < 1 ? 2 : n > 16 ? 32 : 2 * n;
+	for (i = 0; i < 30; i++) {
+		pid = fork();
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			otto_test_refuse_signals(EPERM, 0);
+			(void)sigfillset(&set);
+			CHECK(pthread_sigmask(SIG_BLOCK, &set, &was) == 0);
+			while (n-- > 0)
+				CHECK(pthread_create(&t, NULL, spins, NULL) ==
+				    0);
+			CHECK(pthread_sigmask(SIG_SETMASK, &was, NULL) == 0);
+			CHECK(pthread_create(&t, NULL, makes_error_thread,
+			    NULL) == 0);
+			(void)spins(NULL);
+		}
+		CHECK(waitpid(pid, &status, 0) == pid);
+		CHECK(WIFSIGNALED(status));
+		if (WTERMSIG(status) != SIGABRT)
+			killed++;
+	}
+	if (killed != 0)
+		fprintf(stderr, "%d of 30 ended by another signal\n", killed);
+	CHECK(killed == 0);
 }
 
 #ifdef CLONE_NEWPID
@@ -7200,6 +7425,51 @@ t_setid_env(void)
 	if (strstr(out, "cfgujm") != NULL || strstr(out, "second") != NULL)
 		fprintf(stderr, "passed on: %s", out);
 	CHECK(strcmp(out, "OTTO_MALLOC_OPTIONS=\nOTTO_MALLOC_OPTIONS=\n") == 0);
+}
+
+/*
+ * An empty value is left alone: a program that sets it itself, to be on the
+ * safe side, may do so with a string that cannot be written.  In a page of its
+ * own: clang puts the program's strings into .data.rel.ro on powerpc64, which
+ * FreeBSD makes read-only only when the constructors have run.  This one comes
+ * before the library's: the same priority, and first at link time.
+ */
+__attribute__((constructor(101)))
+static void
+empty_value_read_only(void)
+{
+	static const char empty[] = "OTTO_MALLOC_OPTIONS=";
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	extern char **environ;
+	char **e, *p;
+
+	if (getenv("OTTO_TEST_EMPTY_ENV") == NULL)
+		return;
+	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1,
+	    0);
+	if (p == MAP_FAILED)
+		_exit(125);
+	memcpy(p, empty, sizeof(empty));
+	if (mprotect(p, pg, PROT_READ) != 0)
+		_exit(125);
+	for (e = environ; *e != NULL; e++)
+		if (strncmp(*e, empty, sizeof(empty) - 1) == 0)
+			*e = p;
+}
+
+static void
+t_setid_env_empty(void)
+{
+	char out[512];
+	int st;
+
+	CHECK(setenv("OTTO_TEST_SETID", "1", 1) == 0);
+	CHECK(setenv("OTTO_TEST_EMPTY_ENV", "1", 1) == 0);
+	CHECK(setenv("OTTO_MALLOC_OPTIONS", "x", 1) == 0);
+	st = run_self(TRY_X, out, sizeof(out));
+	if (WIFSIGNALED(st))
+		fprintf(stderr, "killed by signal %d\n", WTERMSIG(st));
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
 /* ... and it does ignore them, without a word. */
@@ -8197,6 +8467,7 @@ static const struct test tests[] = {
 	{ "release_ways_CG",	t_release_ways,		OPT("jjCG"), E_OK, NULL },
 	{ "release_ways_CS",	t_release_ways,		OPT("CS"), E_OK, NULL },
 	{ "setid_env",		t_setid_env,		NULL,	E_OK, NULL },
+	{ "setid_env_empty",	t_setid_env_empty,	NULL,	E_OK, NULL },
 	{ "setid_ignores_env",	t_setid_ignores_env,	NULL,	E_OK, NULL },
 	{ "no_at_secure",	t_no_at_secure,		NULL,	E_OK, NULL },
 	{ "setid_errno",	t_setid_errno,		NULL,	E_OK, NULL },
@@ -8324,10 +8595,12 @@ static const struct test tests[] = {
 	{ "exit_confined",	t_exit_confined,	NULL,	E_OK, NULL },
 #endif
 	{ "abort_no_signals",	t_abort_no_signals,	NULL,	E_OK, NULL },
+	{ "abort_refused_thread", t_abort_refused_thread, NULL,	E_OK, NULL },
 	{ "error_ends_program",	t_error_ends_program,	NULL,	E_OK, NULL },
 	{ "error_long_name",	t_error_long_name,	NULL,	E_OK, NULL },
 	{ "error_message_arrives", t_error_message_arrives, NULL, E_OK, NULL },
 	{ "error_without_abort", t_error_without_abort,	NULL,	E_OK, NULL },
+	{ "error_no_sigtimedwait", t_error_no_sigtimedwait, NULL, E_OK, NULL },
 	{ "random_error_ends",	t_random_error_ends,	NULL,	E_OK, NULL },
 #ifdef HAVE_RAW_FORK
 	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,

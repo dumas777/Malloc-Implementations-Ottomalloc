@@ -60,6 +60,13 @@ SEND_CFLAGS !=	printf '%s\n' '\#include <sys/socket.h>' 'int main(void)' \
 		    $(CC) -Werror=implicit-function-declaration -x c \
 		    -o otto_sendprobe.out - >/dev/null 2>&1 && \
 		    echo -DOTTO_HAVE_SEND; rm -f otto_sendprobe.out
+# sigtimedwait(2), to throw signals away (OTTO FIX #85): not Darwin, OpenBSD.
+SIGWAIT_CFLAGS !=	printf '%s\n' '\#include <signal.h>' '\#include <time.h>' \
+		    'int main(void) { struct timespec t = { 0, 0 }; sigset_t s;' \
+		    'return sigemptyset(&s) == 0 && sigtimedwait(&s, 0, &t) == -1; }' | \
+		    $(CC) -Werror=implicit-function-declaration -x c \
+		    -o otto_sigwaitprobe.out - >/dev/null 2>&1 && \
+		    echo -DOTTO_HAVE_SIGTIMEDWAIT; rm -f otto_sigwaitprobe.out
 # GNU/Hurd's own calls to read a device: getentropy() there may hang in a
 # fork child (OTTO FIX #39).
 HURD_CFLAGS !=	printf '%s\n' '\#define _GNU_SOURCE' '\#include <hurd.h>' \
@@ -79,7 +86,7 @@ QUEUE_CFLAGS !=	$(CC) -E -include sys/queue.h -x c /dev/null \
 OTTO_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -fno-strict-aliasing \
 		-D_REENTRANT -Wall -Wno-unused-function -Wno-unused-variable \
 		-Icompat $(QUEUE_CFLAGS) $(ENTROPY_CFLAGS) $(HURD_CFLAGS) \
-		$(SEND_CFLAGS) \
+		$(SEND_CFLAGS) $(SIGWAIT_CFLAGS) \
 		$(A4_CFLAGS) $(HARDEN_CFLAGS)
 # Compiler hardening (gcc and clang both have these).  Override with
 # HARDEN_CFLAGS= to build without.  The sanitizer builds undefine FORTIFY.
@@ -533,7 +540,7 @@ clean:
 	    tests/fuzz_ops_nomem tests/fuzz_ops_nomem_san tests/ottomalloc_nomem.o \
 	    tests/ottomalloc_nomem_san.o tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
-	    otto_hurdprobe.out otto_sendprobe.out \
+	    otto_hurdprobe.out otto_sendprobe.out otto_sigwaitprobe.out \
 	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
 	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
 	    tests/libotto_plugin.so tests/libctl_stays.so tests/libctl_goes.so \
