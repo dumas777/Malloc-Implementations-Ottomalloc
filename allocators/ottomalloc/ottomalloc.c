@@ -855,6 +855,30 @@ otto_test_on_sigpending(void (*f)(void))
 	otto_sigpending_does = f;
 }
 
+void	otto_test_clock(long);
+static long otto_clock_step = -1;
+
+/* the library's clock goes on by so many ns at each look; -1: the real one */
+void
+otto_test_clock(long ns)
+{
+	otto_clock_step = ns;
+}
+
+static int
+otto_test_time(clockid_t c, struct timespec *t)
+{
+	static long now;
+
+	if (otto_clock_step < 0)
+		return clock_gettime(c, t);
+	now += otto_clock_step;
+	t->tv_sec = 1000;
+	t->tv_nsec = now;
+	return 0;
+}
+#define clock_gettime(c, t)	otto_test_time(c, t)
+
 void
 otto_test_on_write(void (*f)(void))
 {
@@ -1167,6 +1191,7 @@ otto_abort(const char *msg, size_t len)
 	struct timespec t0, t;
 	sigset_t set, old;
 	int blocked, last, late, again = otto_ending;
+	long long ns;
 	size_t i;
 
 	if (!otto_threads_ready()) {	/* poll(2) is a cancellation point */
@@ -1182,8 +1207,8 @@ otto_abort(const char *msg, size_t len)
 	 */
 	otto_most_signals(&set);
 	(void)sigemptyset(&old);
-	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	late = clock_gettime(CLOCK_MONOTONIC, &t0) != 0;
+	blocked = pthread_sigmask(SIG_BLOCK, &set, &old) == 0;
 	if (len != 0 && otto_error_message(msg, len))
 		late = 1;
 	/*
@@ -1192,12 +1217,13 @@ otto_abort(const char *msg, size_t len)
 	 * open again while it runs.  Those that waited are forgotten, but only
 	 * if there was time for any (a write() to a busy disk takes long, too):
 	 * a sandbox may end this thread, and not the others, for a system call
-	 * that it does not expect.
+	 * that it does not expect.  The same time twice: the clock is too
+	 * coarse to tell (GNU/Hurd's has steps of 10 ms).
 	 */
 	if (!again && otto_handler_may_run(&old)) {
 		if (late || clock_gettime(CLOCK_MONOTONIC, &t) != 0 ||
-		    (t.tv_sec - t0.tv_sec) * 1000000000LL +
-		    t.tv_nsec - t0.tv_nsec > 100 * 1000)
+		    (ns = (t.tv_sec - t0.tv_sec) * 1000000000LL +
+		    t.tv_nsec - t0.tv_nsec) <= 0 || ns > 100 * 1000)
 			otto_forget_signals();
 		otto_send_abort(blocked ? &old : NULL, 0);
 	}

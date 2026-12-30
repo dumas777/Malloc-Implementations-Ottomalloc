@@ -94,6 +94,7 @@ void	otto_test_no_sigtimedwait(void);
 void	otto_test_refuse_action(void);
 void	otto_test_on_sigpending(void (*)(void));
 void	otto_test_on_write(void (*)(void));
+void	otto_test_clock(long);
 /*
  * Random bytes, as malloc.c gets them; f runs once, as a signal handler may,
  * while this thread takes some that the kernel gave (fork children only); and
@@ -7197,6 +7198,8 @@ error_asks(int full)
 		CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
 		signal(SIGABRT, returns_from_signal);
 		otto_test_on_sigpending(sigpending_is_asked);
+		if (!full)	/* on a slow or busy machine, too */
+			otto_test_clock(1000);
 		makes_error();
 		_exit(3);
 	}
@@ -7207,53 +7210,10 @@ error_asks(int full)
 	return 0;
 }
 
-/*
- * Whether a new process here can write a line to a pipe, and do what comes
- * around that, well within the tenth of a millisecond that the library allows.
- */
-static int
-writes_at_once(void)
-{
-	struct timespec t0, t1;
-	struct sigaction sa;
-	struct pollfd p;
-	sigset_t set, was;
-	int fds[2], status;
-	pid_t pid;
-
-	pid = fork();
-	CHECK(pid >= 0);
-	if (pid == 0) {
-		CHECK(pipe(fds) == 0);
-		p.fd = fds[1];
-		p.events = POLLOUT;
-		(void)sigfillset(&set);
-		CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
-		(void)sigprocmask(SIG_BLOCK, &set, &was);
-		(void)poll(&p, 1, 0);
-		(void)!write(fds[1], "an error of this length or so\n", 30);
-		(void)sigaction(SIGABRT, NULL, &sa);
-		CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
-		_exit((t1.tv_sec - t0.tv_sec) * 1000000000LL + t1.tv_nsec -
-		    t0.tv_nsec > 50 * 1000);
-	}
-	CHECK(waitpid(pid, &status, 0) == pid);
-	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
 static void
 t_error_asks_little(void)
 {
-	int i, at_once = 0;
-
-	for (i = 0; i < 100; i++) {	/* a busy machine may take its time */
-		if (!error_asks(0))
-			return;
-		at_once += writes_at_once();
-	}
-	if (at_once < 10)
-		skip("writing a line takes too long here for a difference");
-	CHECK(!"it always asks");
+	CHECK(!error_asks(0));
 }
 
 static void
@@ -7271,7 +7231,6 @@ static void
 signal_during_write(void)
 {
 	(void)kill(getpid(), SIGUSR1);
-	usleep(5000);
 }
 
 static void
@@ -7282,7 +7241,7 @@ handler_runs(int sig)
 }
 
 static void
-t_error_slow_write(void)
+slow_write_takes(long ns)
 {
 	int status;
 	pid_t pid;
@@ -7293,6 +7252,7 @@ t_error_slow_write(void)
 		on_every(SIGABRT, returns_from_signal);
 		on_every(SIGUSR1, handler_runs);
 		otto_test_on_write(signal_during_write);
+		otto_test_clock(ns);
 		makes_error();
 		_exit(3);
 	}
@@ -7300,6 +7260,19 @@ t_error_slow_write(void)
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 34)
 		fprintf(stderr, "another signal's handler ran in the error\n");
 	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+static void
+t_error_slow_write(void)
+{
+	slow_write_takes(1000000);
+}
+
+/* a clock with steps of 10 ms (GNU/Hurd) mostly says that no time went by */
+static void
+t_error_coarse_clock(void)
+{
+	slow_write_takes(0);
 }
 
 #ifdef CLONE_NEWPID
@@ -8871,6 +8844,7 @@ static const struct test tests[] = {
 	{ "error_asks_little",	t_error_asks_little,	NULL,	E_OK, NULL },
 	{ "error_waited_asks",	t_error_waited_asks,	NULL,	E_OK, NULL },
 	{ "error_slow_write",	t_error_slow_write,	NULL,	E_OK, NULL },
+	{ "error_coarse_clock",	t_error_coarse_clock,	NULL,	E_OK, NULL },
 	{ "random_error_ends",	t_random_error_ends,	NULL,	E_OK, NULL },
 #ifdef HAVE_RAW_FORK
 	{ "raw_fork_error_spares_parent", t_raw_fork_error_spares_parent, NULL,
