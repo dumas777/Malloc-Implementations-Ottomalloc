@@ -4248,7 +4248,19 @@ atfork_child(void)
 		atfork_child_does();
 }
 
-__attribute__((constructor(101)))
+/*
+ * Before the library's constructor, which has the priority 101.  Not the same
+ * one and first at link time: gcc on MidnightBSD still uses .ctors, where those
+ * with the same priority run in reverse, so the library's handlers were the
+ * older ones there.  Up to 100 they are reserved for the implementation, which
+ * does nothing here that this could disturb.
+ */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"
+#endif
+#define BEFORE_LIBRARY	__attribute__((constructor(100)))
+
+BEFORE_LIBRARY
 static void
 register_atfork_early(void)
 {
@@ -7685,10 +7697,9 @@ t_setid_env(void)
  * An empty value is left alone: a program that sets it itself, to be on the
  * safe side, may do so with a string that cannot be written.  In a page of its
  * own: clang puts the program's strings into .data.rel.ro on powerpc64, which
- * FreeBSD makes read-only only when the constructors have run.  This one comes
- * before the library's: the same priority, and first at link time.
+ * FreeBSD makes read-only only when the constructors have run.
  */
-__attribute__((constructor(101)))
+BEFORE_LIBRARY
 static void
 empty_value_read_only(void)
 {
