@@ -8028,6 +8028,17 @@ t_release_ways(void)
 	unsigned char *page;
 	struct relblock b;
 
+#if defined(OTTO_TEST_HINT_ONLY) && defined(__gnu_hurd__)
+	/*
+	 * By the system's name, since to ask it would be to crash it: the whole
+	 * system went down in release_ways_CU of this build when the tests ran
+	 * one at a time, and at about this point in each of three complete runs
+	 * (GNU Mach 1.8, 2026-12-30).  G and S were not tried.  The other
+	 * builds run all of them.
+	 */
+	if (strpbrk(getenv("OTTO_MALLOC_OPTIONS"), "UGS") != NULL)
+		skip("in this build it crashes GNU/Hurd itself");
+#endif
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = page_is_closed;
 	sa.sa_flags = SA_NODEFER;	/* peek() jumps out of it */
