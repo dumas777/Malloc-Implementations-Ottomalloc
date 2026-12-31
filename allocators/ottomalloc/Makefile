@@ -381,6 +381,7 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 	NM="$(NM)" sh tests/check_build.sh libottomalloc.so libottomalloc.a \
 	    $(HARDEN_ON) || rc=1; \
 	sh tests/check_install.sh "$(MAKE)" || rc=1; \
+	sh tests/check_san_flags.sh || rc=1; \
 	sh tests/check_branch.sh libottomalloc.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN_ON) || rc=1; \
 	./tests/dlclose_test || rc=1; \
@@ -522,7 +523,8 @@ tsan: tests/fuzz_ops_tsan
 	    ./tests/fuzz_ops_tsan -j 4 -t $(FUZZ_SECS)
 
 tests/fuzz_ops_libfuzzer: tests/fuzz_ops.c $(SRCS)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined $(CPPFLAGS) \
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined \
+	    -fno-sanitize-recover=all $(CPPFLAGS) \
 	    $(OTTO_CFLAGS) $(TEST_NOCONF) -U_FORTIFY_SOURCE \
 	    -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) -DOTTO_LIBFUZZER -o $@ tests/fuzz_ops.c ottomalloc.c $(LIBS)
 

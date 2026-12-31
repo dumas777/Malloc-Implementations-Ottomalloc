@@ -742,7 +742,7 @@ otto_dprintf(int fd, const char *fmt, ...)
 #ifdef OTTO_TEST_HOOKS
 /*
  * Test hooks.  otto_test_on_sleep(f): f runs whenever the library is about to
- * sleep in this thread (NULL: nothing does).  otto_test_refuse_signals(e, all):
+ * sleep in this thread, or would be if it could (NULL: nothing does).  otto_test_refuse_signals(e, all):
  * the system refuses to signal a thread, with error e, and this process at all
  * (all != 0).  otto_test_no_abort(1): the C library's abort() is not reached,
  * _exit(9) instead; (2): it is a trap that comes again when a handler returns,
@@ -2413,6 +2413,10 @@ otto_lock_pause(int tries, int may_sleep)
 {
 	struct timespec ms1 = { 0, 1000 * 1000 };
 
+#ifdef OTTO_TEST_HOOKS
+	if (tries == OTTO_LOCK_YIELDS && !may_sleep && otto_sleep_does != NULL)
+		otto_sleep_does();	/* where it would sleep elsewhere */
+#endif
 	if (tries < OTTO_LOCK_YIELDS || !may_sleep)
 		(void)sched_yield();
 	else
