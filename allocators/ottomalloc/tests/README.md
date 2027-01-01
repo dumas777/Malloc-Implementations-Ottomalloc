@@ -12,6 +12,7 @@ Run everything with `make test` from `allocators/ottomalloc`.
 | `check_pagesize.sh`, `pagesize_test.c` | A build for the wrong page size refuses to start and says why. |
 | `check_exports.sh` | The shared library exports `otto_*` and nothing else. It reads the dynamic symbols (`nm -D`) on ELF systems and the external ones in Mach-O libraries (macOS). |
 | `check_install.sh` | `make install` puts a new library in place of the old one: it never writes into the file that running programs use, and a copy that fails half way leaves the old library. |
+| `check_no_static.sh`, `why_no_static.sh` | The fully static test is skipped only where the system is the reason (no static C library, or static programs do not run); any other failed build fails `make test`. |
 | `check_noconf.sh` | The test programs and fuzzers are built not to read `/etc/ottomalloc.conf`, whose options would be added to every set being tested. |
 | `noaslr.sh` | Runs a program without address randomisation; `make test` repeats two tests of option `M` that way. |
 | `no_core.h` | Keeps the tests' expected aborts from producing core dumps, or starting the program that handles them. |

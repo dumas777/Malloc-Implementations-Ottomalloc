@@ -28,6 +28,7 @@ crash-*
 /tests/dlopen_fork_test
 /tests/entry_marks
 /tests/static_test
+/tests/static-tmp/
 /otto_probe_static.out
 /tests/log-*.txt
 /tests/install-tmp/
