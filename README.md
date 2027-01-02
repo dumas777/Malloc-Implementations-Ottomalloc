@@ -20,6 +20,7 @@ make fuzz CC=clang            # op-sequence fuzzer under ASan+UBSan
 make fuzz-nomem CC=clang      # the same with mmap() and friends failing now and then
 make fuzz-libfuzzer CC=clang  # coverage-guided fuzzing
 make tsan CC=clang            # data races under ThreadSanitizer
+make msan CC=clang            # uninitialised variables under MemorySanitizer
 ```
 
 You need a C11 compiler, a make that supports `!=` (BSD make, or GNU make 4.0 or later), and a libc with `arc4random(3)` (the BSDs, macOS, glibc 2.36 or later).  For musl based systems (and glibc before 2.36), build my Arc4random-OpenBSDport repo (arc4random-musl), a port of OpenBSD's arc4random, and point `ARC4RANDOM` at its directory: `make test ARC4RANDOM=$HOME/arc4random-musl`. Its shared library is linked, so `libottomalloc.so` still exports only `otto_*`. Without `ARC4RANDOM` the system's arc4random is used. A C library without `<sys/queue.h>` (musl) gets the few `LIST_*` macros malloc.c needs from `compat/queue/`, which the Makefile adds only then.

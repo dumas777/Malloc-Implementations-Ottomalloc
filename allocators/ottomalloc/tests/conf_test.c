@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -33,6 +34,7 @@ static const char *child_env;	/* OTTO_MALLOC_OPTIONS for the child */
  */
 static const char FIFO[] = "(make the file a FIFO)";
 static const char LOOP[] = "(a symbolic link to itself)";
+static const char READ_FAILS[] = "(a file that opens, but cannot be read)";
 #define PERM_NONE	((mode_t)-1)	/* perm: mode 0 */
 
 /*
@@ -70,14 +72,40 @@ check_perm(const char *name, const char *conf, int expect_abort,
 	pid_t pid;
 
 	unlink(OTTO_MALLOC_CONF);
-	expect_warn = conf == LOOP || conf == FIFO || perm == PERM_NONE ||
-	    (perm & (S_IWGRP | S_IWOTH)) != 0;
+	expect_warn = conf == LOOP || conf == FIFO || conf == READ_FAILS ||
+	    perm == PERM_NONE || (perm & (S_IWGRP | S_IWOTH)) != 0;
 	if (conf == LOOP) {
 		/* a link to itself: open() fails with ELOOP, even for root */
 		const char *base = strrchr(OTTO_MALLOC_CONF, '/');
 
 		base = base != NULL ? base + 1 : OTTO_MALLOC_CONF;
 		if (symlink(base, OTTO_MALLOC_CONF) != 0) {
+			perror("symlink");
+			failures++;
+			return;
+		}
+	} else if (conf == READ_FAILS) {
+		/*
+		 * A regular file of this user's that opens, but whose first
+		 * page cannot be read: Linux has one, the program's memory.
+		 * From obsdmalloc.
+		 */
+		static const char mem[] = "/proc/self/mem";
+		struct stat st;
+		char c;
+		int fd = open(mem, O_RDONLY);
+		int fits = fd >= 0 && fstat(fd, &st) == 0 &&
+		    S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+		    (st.st_mode & 022) == 0 && read(fd, &c, 1) < 0;
+
+		if (fd >= 0)
+			close(fd);
+		if (!fits) {
+			printf("%-24s skipped (no file here that opens but "
+			    "cannot be read)\n", name);
+			return;
+		}
+		if (symlink(mem, OTTO_MALLOC_CONF) != 0) {
 			perror("symlink");
 			failures++;
 			return;
@@ -258,6 +286,11 @@ main(int argc, char *argv[])
 	check_perm("conf_unreadable_warns", "X\n", 0, "child", PERM_NONE);
 	check_perm("conf_loop_warns", LOOP, 0, "child", 0);
 	/*
+	 * "canary" allocates before no_core(), "child" after: a program that
+	 * can have no core file cannot open its /proc/self/mem either.
+	 */
+	check_perm("conf_read_fails_warns", READ_FAILS, 0, "canary", 0);
+	/*
 	 * OTTO FIX (#55): who starts a set-ID program can keep it from reading
 	 * the file; it then uses S.  Not where the file is only missing, or
 	 * readable, nor in another program.
@@ -265,6 +298,7 @@ main(int argc, char *argv[])
 	check_perm("conf_unreadable_plain", LOOP, 0, "canary", 0);
 	child_setid = "1";
 	check_perm("conf_setid_uses_S", LOOP, 1, "canary", 0);
+	check_perm("conf_setid_read_fails", READ_FAILS, 1, "canary", 0);
 	check_mode("conf_setid_missing", NULL, 0, "canary");
 	check_mode("conf_setid_readable", "j\n", 0, "canary");
 	check_mode("conf_setid_C", "C\n", 1, "canary");

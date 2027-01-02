@@ -315,8 +315,9 @@ tests/libctl_goes.so: tests/dlclose_control.c
 tests/dlopen_fork_test: tests/dlopen_fork_test.c
 	$(CC) $(CFLAGS) -fno-builtin -Wall -o $@ tests/dlopen_fork_test.c
 
-# manual (needs root): see tests/suid.c.  tests/suid_check is the same
-# program, which make test runs unprivileged (tests/check_suid.sh).
+# tests/suid_check: run by make test as a set-group-ID program
+# (tests/check_suid.sh).  tests/suid is the same, for a run as a set-user-ID
+# one, by hand, which needs root: see tests/suid.c.
 tests/suid tests/suid_check: tests/suid.c ottomalloc.o
 	$(CC) $(CFLAGS) -Wall -o $@ tests/suid.c ottomalloc.o $(LIBS)
 
@@ -433,8 +434,9 @@ test: $(TESTS) libottomalloc.so libottomalloc.a tests/fuzz_ops_plain \
 #                             or the kernel's limit on mappings runs out
 #   make tsan                 the threaded driver under ThreadSanitizer,
 #                             split as make fuzz-libfuzzer is
+#   make msan CC=clang        make fuzz under MemorySanitizer (clang only)
 #
-# tests/fuzz_ops, _tsan and _libfuzzer depend on the sources only, not on
+# tests/fuzz_ops, _tsan, _msan and _libfuzzer depend on the sources only, not on
 # CC: delete them before running with the other compiler, or the old
 # binary runs again.
 #
@@ -482,18 +484,45 @@ tests/fuzz_ops_nomem_san: tests/fuzz_ops.c tests/ottomalloc_nomem_san.o
 fuzz-nomem:
 	$(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_nomem_san
 
+# which fuzzer make fuzz runs, and options to add to every set
 FUZZ_PROG =	tests/fuzz_ops
+FUZZ_ADD =
 
 fuzz: $(FUZZ_PROG)
 	@sh tests/check_noconf.sh $(FUZZ_PROG)
 	@rc=0; for o in $(FUZZ_OPTS); do \
 	    [ "$$o" = none ] && v= || v=$$o; \
+	    v="$${v}$(FUZZ_ADD)"; \
 	    for j in 1 4; do \
 	        OTTO_MALLOC_OPTIONS="$$v" ./$(FUZZ_PROG) -j $$j \
 	            -t $(FUZZ_SECS) -o "tests/fuzz-crash-$$o-j$$j.bin" \
 	            || { echo "FAILED: options '$$v', $$j thread(s)"; rc=1; }; \
 	    done; \
 	done; exit $$rc
+
+# MemorySanitizer (clang only) finds the use of uninitialised variables, which
+# ASan does not look for.  Memory from mmap() counts as initialised, so what a
+# program reads from a new block is not reported.  From obsdmalloc, which
+# measured the following.  -O0: with -O1 clang decides what an uninitialised
+# variable holds before MemorySanitizer looks, and OTTO FIX (#6), taken out,
+# went unnoticed.  Option M gets five inputs only: the shadow memory grows by
+# about 100 MB for each (Linux x86_64), so all other runs are under m.
+# abort_on_error: only then does the fuzzer save the input.
+MSAN =		-fsanitize=memory -fno-omit-frame-pointer
+tests/ottomalloc_msan.o: tests/msan.h $(SRCS)
+	$(CC) -O0 -g $(MSAN) $(CPPFLAGS) $(OTTO_CFLAGS) $(TEST_NOCONF) \
+	    -U_FORTIFY_SOURCE -DOTTO_PAGE_SHIFT=$(OTTO_PAGE_SHIFT) \
+	    -include tests/msan.h -Wno-macro-redefined -c ottomalloc.c -o $@
+tests/fuzz_ops_msan: tests/fuzz_ops.c tests/ottomalloc_msan.o
+	$(CC) -O0 -g $(MSAN) -Wall -o $@ tests/fuzz_ops.c \
+	    tests/ottomalloc_msan.o $(LIBS)
+
+msan: tests/fuzz_ops_msan
+	@sh tests/check_noconf.sh tests/fuzz_ops_msan
+	MSAN_OPTIONS="abort_on_error=1:$$MSAN_OPTIONS" OTTO_MALLOC_OPTIONS=M \
+	    ./tests/fuzz_ops_msan -j 1 -n 5 -o tests/fuzz-crash-msan-M.bin
+	MSAN_OPTIONS="abort_on_error=1:$$MSAN_OPTIONS" \
+	    $(MAKE) fuzz FUZZ_PROG=tests/fuzz_ops_msan FUZZ_ADD=m
 
 # Data races: the threaded fuzz driver under ThreadSanitizer (clang or gcc);
 # TSan exits non-zero on any report.
@@ -537,14 +566,15 @@ clean:
 	    tests/ottomalloc_conf.o tests/ottomalloc_wrongpage.o \
 	    tests/ottomalloc_san.o tests/ottomalloc_pattern.o tests/ottomalloc_hintonly.o tests/ottomalloc_hooks.o tests/fuzz_ops tests/fuzz_ops_plain tests/fuzz_ops_libfuzzer tests/fuzz_ops_tsan \
 	    tests/fuzz_ops_nomem tests/fuzz_ops_nomem_san tests/ottomalloc_nomem.o \
-	    tests/ottomalloc_nomem_san.o tests/log-*.txt tests/static_test \
+	    tests/ottomalloc_nomem_san.o tests/ottomalloc_msan.o \
+	    tests/fuzz_ops_msan tests/log-*.txt tests/static_test \
 	    otto_probe_static.out otto_ldprobe.o otto_ldprobe.out otto_entprobe.out \
 	    otto_hurdprobe.out otto_sendprobe.out otto_sigwaitprobe.out \
 	    otto_exports.map otto_exports.sym otto_ldprobe.map otto_ldprobe.sym \
 	    tests/libotto_leak.so tests/export_leak.o tests/ottotest.noaslr \
 	    tests/libotto_plugin.so tests/libctl_stays.so tests/libctl_goes.so \
 	    tests/entry_marks \
-	    $(TESTS) tests/suid $(TEST_CONF)
+	    $(TESTS) tests/suid tests/suid_setgid $(TEST_CONF)
 	rm -f tests/install-tmp/in-use tests/install-tmp/log \
 	    tests/install-tmp/bin/cp tests/install-tmp/bin/install \
 	    tests/install-tmp/p/lib/libottomalloc.* \
@@ -563,4 +593,4 @@ llvm-test:
 	    LDFLAGS="$(LDFLAGS) -fuse-ld=lld"
 
 .PHONY: all test clean install gnu-test llvm-test fuzz fuzz-nomem \
-	fuzz-libfuzzer tsan
+	fuzz-libfuzzer msan tsan

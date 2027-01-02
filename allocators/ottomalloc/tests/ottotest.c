@@ -436,12 +436,23 @@ t_calloc_zeroed(void)
 	}
 }
 
+/*
+ * The product must be small again: until 2027-01-02 it was still too large to
+ * be had, and the test passed without the check for the overflow.  From
+ * obsdmalloc.
+ */
+static volatile size_t times_16_is_96 = SIZE_MAX / 16 + 1 + 6;
+
 static void
 t_calloc_overflow(void)
 {
 	errno = 0;
 	CHECK(otto_calloc(SIZE_MAX / 2, 3) == NULL);
 	CHECK(errno == ENOMEM);
+	errno = 0;
+	CHECK(otto_calloc(times_16_is_96, 16) == NULL && errno == ENOMEM);
+	errno = 0;
+	CHECK(otto_calloc(16, times_16_is_96) == NULL && errno == ENOMEM);
 }
 
 static void
@@ -877,6 +888,9 @@ t_recallocarray(void)
 	otto_free(p);
 	errno = 0;
 	CHECK(otto_recallocarray(NULL, 0, SIZE_MAX / 2, 3) == NULL);
+	CHECK(errno == ENOMEM);
+	errno = 0;
+	CHECK(otto_recallocarray(NULL, 0, times_16_is_96, 16) == NULL);
 	CHECK(errno == ENOMEM);
 }
 
@@ -3300,6 +3314,10 @@ t_table_half_full(void)
  * inaccessible before the page's record is made; when that failed, the page
  * went to the cache, which writes junk to it.  One child for each number of
  * mappings that may still succeed, so that each step fails in one of them.
+ * The last child has mappings, but its table of pages cannot grow: since OTTO
+ * FIX #59 that makes malloc() fail only once the table is three quarters
+ * full, which the others reach with 4K pages, but not with larger ones (from
+ * obsdmalloc, where the test missed the mistake with 16K pages).
  */
 static void
 t_malloc0_nomem(void)
@@ -3309,11 +3327,11 @@ t_malloc0_nomem(void)
 	pid_t pid;
 
 	otto_free(otto_malloc(1));	/* set up first */
-	for (n = 0; n < 24; n++) {
+	for (n = 0; n <= 24; n++) {
 		pid = fork();
 		CHECK(pid >= 0);
 		if (pid == 0) {
-			otto_test_nomem(n, 0);
+			otto_test_nomem(n < 24 ? n : -1, n < 24 ? 0 : 8);
 			for (i = 0; otto_malloc(0) != NULL; i++)
 				CHECK(i < 10000000);
 			CHECK(errno == ENOMEM);
@@ -3325,8 +3343,9 @@ t_malloc0_nomem(void)
 		}
 		CHECK(waitpid(pid, &status, 0) == pid);
 		if (WIFSIGNALED(status))
-			fprintf(stderr, "%ld mappings, then none: malloc(0) "
-			    "died of signal %d\n", n, WTERMSIG(status));
+			fprintf(stderr, "%ld mappings, then %s: malloc(0) "
+			    "died of signal %d\n", n, n < 24 ? "none" :
+			    "more, but no larger table", WTERMSIG(status));
 		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 			bad++;
 	}
@@ -8522,6 +8541,213 @@ t_errno_in_thread(void)
 	CHECK(pthread_join(t, NULL) == 0);
 }
 
+/* ------------------------- cases found by looking at what no test reached */
+
+/*
+ * What the tests below do had no test until 2027-01-02.  The library did all
+ * of it right.  From obsdmalloc, which measured what its tests reach.
+ */
+static volatile size_t too_big = SIZE_MAX - 10;	/* rounded up, it is small */
+
+/* Runs f in a child; what it wrote to stderr goes to out.  Its status. */
+static int
+in_child(void (*f)(void), char *out, size_t outsz)
+{
+	size_t len = 0;
+	ssize_t n;
+	int fds[2], status;
+	pid_t pid;
+
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		alarm(20);
+		dup2(fds[1], STDERR_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		f();
+		_exit(0);
+	}
+	close(fds[1]);
+	while (len < outsz - 1 &&
+	    (n = read(fds[0], out + len, outsz - 1 - len)) != 0) {
+		if (n < 0 && errno != EINTR)
+			break;
+		if (n > 0)
+			len += (size_t)n;
+	}
+	out[len] = '\0';
+	close(fds[0]);
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return status;
+}
+
+/* Afterwards the pool must be usable: not locked, nor taken for in use. */
+static void
+t_calloc_conceal_overflow(void)
+{
+	unsigned char *p;
+
+	errno = 0;
+	CHECK(otto_calloc_conceal(times_16_is_96, 16) == NULL &&
+	    errno == ENOMEM);
+	errno = 0;
+	CHECK(otto_calloc_conceal(16, times_16_is_96) == NULL &&
+	    errno == ENOMEM);
+	p = otto_calloc_conceal(10, 10);
+	CHECK(p != NULL && p[0] == 0 && p[99] == 0);
+	otto_free(p);
+}
+
+/* An old size that no block can have: EINVAL, as OpenBSD's man page says. */
+static void
+t_recallocarray_old_overflow(void)
+{
+	unsigned char *p = otto_malloc(100);
+
+	CHECK(p != NULL);
+	fill(p, 100, 4);
+	errno = 0;
+	CHECK(otto_recallocarray(p, times_16_is_96, 10, 16) == NULL &&
+	    errno == EINVAL);
+	CHECK(check_fill(p, 100, 4));
+	p = otto_recallocarray(p, 100, 200, 1);
+	CHECK(p != NULL && check_fill(p, 100, 4) && p[100] == 0);
+	otto_free(p);
+}
+
+/* As recallocarray_too_big and _too_small, for a small block. */
+static void
+t_recallocarray_small_too_big(void)
+{
+	stale_sink = otto_recallocarray(otto_malloc(100), 1000, 10, 1);
+}
+
+static void
+t_recallocarray_small_too_small(void)
+{
+	stale_sink = otto_recallocarray(otto_malloc(100), 50, 200, 1);
+}
+
+/*
+ * free_large_interior is about another page than the block's first one, which
+ * is no block's at all.  Here the block is found, and must not be freed.
+ */
+static void
+t_free_large_first_page(void)
+{
+	char *p = otto_malloc(scaled(100000));
+
+	otto_free(p + 16);
+}
+
+static void
+t_usable_size_large_first_page(void)
+{
+	char *p = otto_malloc(scaled(100000));
+
+	(void)otto_malloc_usable_size(p + 16);
+}
+
+/* ... and in a block that was moved towards the end of its page */
+static void
+t_usable_size_moved_interior(void)
+{
+	char *p = otto_malloc((size_t)sysconf(_SC_PAGESIZE) * 3 / 4);
+
+	(void)otto_malloc_usable_size(p - 16);
+}
+
+/* realloc() to a size that cannot be had leaves the old block as it was. */
+static void
+t_realloc_huge(void)
+{
+	size_t sizes[] = { 100, scaled(3000), scaled(100000) };
+	size_t huge[] = { SIZE_MAX, too_big,
+	    SIZE_MAX - (size_t)sysconf(_SC_PAGESIZE), SIZE_MAX / 2 };
+	size_t i, j;
+
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+		for (j = 0; j < sizeof(huge) / sizeof(huge[0]); j++) {
+			unsigned char *p = otto_malloc(sizes[i]);
+
+			CHECK(p != NULL);
+			fill(p, sizes[i], 3);
+			errno = 0;
+			CHECK(otto_realloc(p, huge[j]) == NULL &&
+			    errno == ENOMEM);
+			CHECK(check_fill(p, sizes[i], 3));
+			otto_free(p);
+		}
+}
+
+static void
+t_aligned_huge(void)
+{
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE), al;
+	void *p = &p;
+
+	for (al = 64; al <= 4 * pg; al *= 4) {
+		errno = 0;
+		CHECK(otto_aligned_alloc(al, too_big) == NULL &&
+		    errno == ENOMEM);
+		errno = 0;	/* which posix_memalign() does not set */
+		CHECK(otto_posix_memalign(&p, al, too_big) == ENOMEM);
+		CHECK(errno == 0 && p == &p);
+	}
+}
+
+/* The option X, for every function that can run out of memory. */
+static void x_malloc(void) { stale_sink = otto_malloc(too_big); }
+static void x_conceal(void) { stale_sink = otto_malloc_conceal(too_big); }
+static void x_calloc(void) { stale_sink = otto_calloc(too_big, 3); }
+static void x_calloc_conceal(void)
+{ stale_sink = otto_calloc_conceal(too_big, 3); }
+static void x_realloc(void)
+{ stale_sink = otto_realloc(otto_malloc(10), too_big); }
+static void x_recallocarray(void)
+{ stale_sink = otto_recallocarray(otto_malloc(10), 1, too_big, 10); }
+static void x_aligned_alloc(void)
+{ stale_sink = otto_aligned_alloc(64, too_big); }
+static void x_posix_memalign(void)
+{ void *p; (void)!otto_posix_memalign(&p, 64, too_big); }
+
+/*
+ * asks_first: Darwin's libmalloc, through which a program's calls come unless
+ * the library is linked in, refuses a size within two pages of SIZE_MAX itself.
+ * The library never hears of it, so these ask for a little less there.
+ */
+static void
+t_xmalloc_every_way(void)
+{
+	static const struct {
+		const char *name;
+		void (*f)(void);
+	} ways[] = {
+		{ "malloc", x_malloc }, { "malloc_conceal", x_conceal },
+		{ "calloc", x_calloc }, { "calloc_conceal", x_calloc_conceal },
+		{ "realloc", x_realloc },
+		{ "recallocarray", x_recallocarray },
+		{ "aligned_alloc", x_aligned_alloc },
+		{ "posix_memalign", x_posix_memalign },
+	};
+	char out[512];
+	size_t i;
+	int st, failures = 0;
+
+	for (i = 0; i < sizeof(ways) / sizeof(ways[0]); i++) {
+		st = in_child(ways[i].f, out, sizeof(out));
+		if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGABRT ||
+		    strstr(out, "out of memory") == NULL) {
+			fprintf(stderr, "%s: status %#x, \"%s\"\n",
+			    ways[i].name, (unsigned)st, out);
+			failures++;
+		}
+	}
+	CHECK(failures == 0);
+}
+
 #define OPT(o)	"OTTO_MALLOC_OPTIONS=" o
 
 static const struct test tests[] = {
@@ -8586,11 +8812,15 @@ static const struct test tests[] = {
 	{ "calloc_zeroed",	t_calloc_zeroed,	NULL,	E_OK, NULL },
 	{ "calloc_zeroed_J",	t_calloc_zeroed,	OPT("JJ"), E_OK, NULL },
 	{ "calloc_overflow",	t_calloc_overflow,	NULL,	E_OK, NULL },
+	{ "calloc_conceal_overflow", t_calloc_conceal_overflow, NULL, E_OK,
+	    NULL },
 	{ "realloc_preserves",	t_realloc_preserves,	NULL,	E_OK, NULL },
 	{ "realloc_preserves_C", t_realloc_preserves,	OPT("C"), E_OK, NULL },
 	{ "realloc_preserves_G", t_realloc_preserves,	OPT("G"), E_OK, NULL },
 	{ "realloc_preserves_R", t_realloc_preserves,	OPT("R"), E_OK, NULL },
 	{ "realloc_null",	t_realloc_null,		NULL,	E_OK, NULL },
+	{ "realloc_huge",	t_realloc_huge,		NULL,	E_OK, NULL },
+	{ "realloc_huge_G",	t_realloc_huge,		OPT("G"), E_OK, NULL },
 	{ "realloc_no_clobber",	t_realloc_no_clobber,	NULL,	E_OK, NULL },
 	{ "realloc_in_place",	t_realloc_grows_in_place, NULL,	E_OK, NULL },
 	{ "realloc_hint_no_leak", t_realloc_hint_no_leak, OPT("<<<<<<<"),
@@ -8599,6 +8829,8 @@ static const struct test tests[] = {
 	{ "memalign_invalid",	t_memalign_invalid,	NULL,	E_OK, NULL },
 	{ "aligned_alloc",	t_aligned_alloc,	NULL,	E_OK, NULL },
 	{ "aligned_alloc_C",	t_aligned_alloc,	OPT("C"), E_OK, NULL },
+	{ "aligned_huge",	t_aligned_huge,		NULL,	E_OK, NULL },
+	{ "aligned_huge_G",	t_aligned_huge,		OPT("G"), E_OK, NULL },
 	{ "signal_reentry",	t_signal_reentry,	NULL,	E_ABORT,
 	    "recursive call" },
 	{ "signal_reentry_ticker", t_signal_reentry, "OTTO_TEST_REENTRY_TICKER=1",
@@ -8649,6 +8881,15 @@ static const struct test tests[] = {
 	    E_ABORT, "inconsistent" },
 	{ "recallocarray_too_small_G", t_recallocarray_oldsize_too_small_guard,
 	    OPT("G"), E_ABORT, "inconsistent" },
+	{ "recallocarray_old_overflow", t_recallocarray_old_overflow, NULL,
+	    E_OK, NULL },
+	/* C: then the message is "recorded size", and too small is noticed */
+	{ "recallocarray_small_too_big", t_recallocarray_small_too_big, NULL,
+	    E_ABORT, "chunk size" },
+	{ "recallocarray_small_too_big_C", t_recallocarray_small_too_big,
+	    OPT("C"), E_ABORT, "recorded size 100 != 1000" },
+	{ "recallocarray_small_too_small_C", t_recallocarray_small_too_small,
+	    OPT("C"), E_ABORT, "recorded size 100 != 50" },
 	{ "freezero",		t_freezero,		NULL,	E_OK, NULL },
 	{ "freezero_C",		t_freezero,		OPT("C"), E_OK, NULL },
 	{ "conceal",		t_conceal,		NULL,	E_OK, NULL },
@@ -8663,6 +8904,10 @@ static const struct test tests[] = {
 	{ "getsize_alias",	t_getsize_alias,	NULL,	E_OK, NULL },
 	{ "usable_size_bogus",	t_usable_size_bogus,	NULL,	E_ABORT,
 	    "modified chunk-pointer" },
+	{ "usable_size_large_first_page", t_usable_size_large_first_page, NULL,
+	    E_ABORT, "malloc_usable_size(): bogus pointer" },
+	{ "usable_size_moved_interior", t_usable_size_moved_interior, NULL,
+	    E_ABORT, "malloc_usable_size(): bogus moved pointer" },
 	{ "double_free_F",	t_double_free_F,	OPT("F"), E_ABORT,
 	    "double free" },
 	{ "double_free_default", t_double_free_default,	NULL,	E_ABORT,
@@ -8714,6 +8959,8 @@ static const struct test tests[] = {
 	{ "free_page0",		t_free_page0,		NULL,	E_ABORT,
 	    "bogus pointer" },
 	{ "free_large_interior", t_free_large_interior,	NULL,	E_ABORT,
+	    "bogus pointer" },
+	{ "free_large_first_page", t_free_large_first_page, NULL, E_ABORT,
 	    "bogus pointer" },
 	{ "free_moved_interior", t_free_moved_interior,	NULL,	E_ABORT,
 	    "bogus" },
@@ -8820,6 +9067,7 @@ static const struct test tests[] = {
 	{ "open_fails",		t_open_fails,		OPT("U"), E_OK, NULL },
 	{ "xmalloc_env",	t_xmalloc,		OPT("X"), E_ABORT,
 	    "out of memory" },
+	{ "xmalloc_every_way",	t_xmalloc_every_way,	OPT("X"), E_OK, NULL },
 	{ "legacy_env_ignored",	t_legacy_env_ignored,	"MALLOC_OPTIONS=X",
 	    E_OK, NULL },
 	{ "threads_stress",	t_threads_stress,	NULL,	E_OK, NULL },
